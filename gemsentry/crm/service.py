@@ -23,6 +23,7 @@ from openpyxl.utils import get_column_letter
 
 import paths
 from gemsentry import storage
+from gemsentry.crm.agy_extractor import redact_bid_identifiers
 from gemsentry.crm.annexures import (
     DEFAULT_MAX_ANNEXURE_BYTES,
     download_gem_annexures,
@@ -31,6 +32,22 @@ from gemsentry.crm.annexures import (
 )
 from gemsentry.crm.migration import organize_and_import_legacy_folders
 from gemsentry.crm.repository import CRMRepository, extract_sheet_id, safe_bid_slug, slugify
+from gemsentry.crm.vendor_feed import (
+    build_company_vendor_feed,
+    check_vendor_can_view_bid,
+    compute_deadline_metrics,
+    ingest_dell_shortlist_sync,
+    matches_deadline_scope,
+    resolve_identifier_to_bid_no,
+    resolve_vendor_est_value,
+    sanitize_vendor_pack_for_vendor,
+    submit_vendor_feed_decision,
+)
+from gemsentry.crm.vendor_pack import (
+    build_or_refresh_vendor_pack,
+    make_ref_code,
+    vendor_pack_worker,
+)
 from gemsentry.master_sheet import master_sheet_manager
 
 logger = logging.getLogger("gemsentry.crm.service")
@@ -324,21 +341,54 @@ class CRMService:
     ) -> dict[str, Any]:
         out = dict(row)
         out["crm_tender_id"] = out["id"]
+        raw_bid_no = str(out.get("bid_no") or "")
+        out["ref_code"] = make_ref_code(raw_bid_no) if raw_bid_no else ""
+
+        raw_meta = out.get("metadata_json") or "{}"
+        try:
+            parsed_analysis = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
+            if not isinstance(parsed_analysis, dict):
+                parsed_analysis = {}
+        except ValueError:
+            parsed_analysis = {}
+
         is_vendor = bool(caller_user and caller_user.get("role") == "vendor")
         is_conf = bool(out.get("confidential_mode", 1))
 
         if is_vendor and is_conf:
+            est_val, est_is_approx = resolve_vendor_est_value(None, parsed_analysis, out)
+            out["bid_no"] = ""
+            out["bid_slug"] = out["ref_code"]
+            out["dossier_rel_path"] = ""
+            out["dossier_path"] = ""
+            out["title"] = redact_bid_identifiers(str(out.get("title") or "")) or "Procurement Requirement"
+            out["organisation"] = redact_bid_identifiers(str(out.get("organisation") or parsed_analysis.get("buyer_org") or ""))
+            out["department"] = redact_bid_identifiers(str(out.get("department") or parsed_analysis.get("buyer_dept") or ""))
+            out["location"] = redact_bid_identifiers(str(out.get("location") or parsed_analysis.get("consignee_state") or ""))
             out["emd_amount"] = None
-            out["est_value_inr"] = None
+            out["est_value_inr"] = est_val
+            out["est_value_estimated"] = est_is_approx
+            out["pdf_url"] = ""
+            out["drive_link"] = ""
+            out["rfp_pdf_rel_path"] = ""
             out["internal_notes"] = ""
             out["metadata_json"] = "{}"
             out["analysis"] = None
+            # Strip Main RFP PDF and scrub any bid identifiers or disk paths from dossier files
+            safe_files: list[dict[str, Any]] = []
+            for f in out.get("files") or []:
+                if f.get("file_kind") == "rfp":
+                    continue
+                f_copy = dict(f)
+                f_copy["filename"] = redact_bid_identifiers(str(f_copy.get("filename") or "")) or "Document"
+                f_copy["original_filename"] = f_copy["filename"]
+                f_copy["rel_path"] = ""
+                f_copy["source_url"] = ""
+                f_copy["tenders_url"] = None
+                safe_files.append(f_copy)
+            out["files"] = safe_files
         else:
-            raw_meta = out.get("metadata_json") or "{}"
-            try:
-                out["analysis"] = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
-            except ValueError:
-                out["analysis"] = {}
+            out["analysis"] = parsed_analysis
         return out
 
     # ------------------------------------------------------------------
@@ -361,9 +411,24 @@ class CRMService:
             raw_sfs = self.repo.list_subfolders(company_id=user_cid)
             subfolders = [s for s in raw_sfs if not scope or s["slug"].lower() == scope]
             counts = self.repo.counts_summary(company_id=user_cid, subfolder_scope=scope or None)
-            assignments_by_bid = self.repo.list_assignments_map(
-                company_id=user_cid, subfolder_scope=scope or None
-            )
+            raw_map = self.repo.list_assignments_map(company_id=user_cid, subfolder_scope=scope or None)
+            is_conf = bool(user and user.get("role") == "vendor" and companies and companies[0].get("confidential_mode", 1))
+            if is_conf:
+                assignments_by_bid = {
+                    make_ref_code(b): [
+                        {
+                            **a,
+                            "bid_no": "",
+                            "bid_slug": make_ref_code(b),
+                            "ref_code": make_ref_code(b),
+                            "dossier_rel_path": "",
+                        }
+                        for a in items
+                    ]
+                    for b, items in raw_map.items()
+                }
+            else:
+                assignments_by_bid = raw_map
         else:
             companies = []
             subfolders = []
@@ -444,6 +509,7 @@ class CRMService:
             "google_sheet_id",
             "google_sheet_url",
             "vendor_sheet_key",
+            "auto_business_line",
             "confidential_mode",
             "auto_sync_master",
             "is_active",
@@ -511,6 +577,7 @@ class CRMService:
         q: str = "",
         stage: str = "",
         vendor_decision: str = "",
+        deadline_scope: str = "",
     ) -> list[dict[str, Any]]:
         self.ensure_initialized()
         if not caller_user:
@@ -545,7 +612,21 @@ class CRMService:
             stage=stage,
             vendor_decision=vendor_decision,
         )
-        return [self._sanitize_tender_for_user(r, caller_user) for r in rows]
+        now = datetime.datetime.now()
+        clean_scope = (deadline_scope or "").strip().lower()
+        filtered_rows: list[tuple[float, dict[str, Any]]] = []
+        for r in rows:
+            end_str = r.get("end_date") or ""
+            if not matches_deadline_scope(end_str, clean_scope, now=now):
+                continue
+            _rem, days_int, sort_ts = compute_deadline_metrics(end_str, now=now)
+            sanitized = self._sanitize_tender_for_user(r, caller_user)
+            sanitized["days_left"] = days_int
+            filtered_rows.append((sort_ts, sanitized))
+
+        if clean_scope in ("realistic", "open", "closing_soon"):
+            filtered_rows.sort(key=lambda pair: pair[0])
+        return [item for _ts, item in filtered_rows]
 
     def _get_scraped_record(self, bid_no: str) -> tuple[dict[str, Any] | None, str | None]:
         """Look up a scraped tender in TENDERS_DIR (and optional personel workspace)."""
@@ -607,120 +688,222 @@ class CRMService:
         if not bid_no or not str(bid_no).strip():
             return None
 
-        clean_bid = str(bid_no).strip()
+        raw_ident = str(bid_no).strip()
+        resolved_bid = resolve_identifier_to_bid_no(self, raw_ident) or raw_ident
+        clean_bid = resolved_bid.strip()
         is_admin = self._is_admin(caller_user)
         assignments = self.repo.get_assignments_for_bid(clean_bid)
 
+        vendor_company: dict[str, Any] | None = None
         if not is_admin:
-            user_cid = (caller_user.get("company_id") or "").strip()
+            vendor_company = check_vendor_can_view_bid(self, caller_user, clean_bid)
+            user_cid = vendor_company["id"]
             scope = (caller_user.get("subfolder_scope") or "").strip().lower()
-            visible_assignments = [
+            assignments = [
                 a for a in assignments
                 if a["company_id"] == user_cid
                 and (not scope or (a.get("subfolder_slug") or "").lower() == scope)
             ]
-            if not visible_assignments:
-                raise PermissionError("Forbidden: tender is not assigned to your company/folder.")
-            assignments = visible_assignments
 
-        scraped, _ws_dir = self._get_scraped_record(clean_bid) if is_admin else (None, None)
-        if scraped is None and is_admin and assignments:
+        scraped, _ws_dir = self._get_scraped_record(clean_bid)
+        if scraped is None and assignments:
             scraped, _ws_dir = self._get_scraped_record(assignments[0]["bid_no"])
 
-        if scraped is None and not assignments:
+        existing_pack = self.repo.get_vendor_pack(clean_bid)
+        if scraped is None and not assignments and existing_pack is None:
             return None
 
         sanitized_assignments = [self._sanitize_tender_for_user(a, caller_user) for a in assignments]
         primary_crm = sanitized_assignments[0] if sanitized_assignments else None
 
-        # Collect CRM files and find best local PDF for inline preview & embedded link extraction
-        combined_files: list[dict[str, Any]] = []
-        seen_file_ids: set[int] = set()
-        for a in sanitized_assignments:
-            for f in a.get("files") or []:
-                if f["id"] not in seen_file_ids:
-                    seen_file_ids.add(f["id"])
-                    combined_files.append(f)
+        is_conf_vendor = bool(
+            caller_user.get("role") == "vendor"
+            and (
+                (primary_crm and primary_crm.get("confidential_mode", 1))
+                or (vendor_company and vendor_company.get("confidential_mode", 1))
+            )
+        )
 
+        # Resolve physical RFP PDF on disk (server-side only; never exposed to confidential vendors)
         abs_pdf: str | None = None
         inline_pdf_url = ""
-        for f in combined_files:
-            if f["filename"].lower().endswith(".pdf") and f["file_kind"] == "rfp":
-                try:
-                    cand = self._safe_tenders_join(*f["rel_path"].split("/"))
-                    if os.path.isfile(cand):
-                        abs_pdf = cand
-                        inline_pdf_url = f["inline_url"]
-                        break
-                except ValueError:
-                    continue
-
-        if abs_pdf is None and is_admin:
-            abs_pdf = self._resolve_scraped_pdf_abs(scraped, clean_bid)
+        raw_assignments_for_pdf = self.repo.get_assignments_for_bid(clean_bid)
+        for a in raw_assignments_for_pdf:
+            for f in a.get("files") or []:
+                if f["filename"].lower().endswith(".pdf") and f["file_kind"] == "rfp":
+                    try:
+                        cand = self._safe_tenders_join(*f["rel_path"].split("/"))
+                        if os.path.isfile(cand):
+                            abs_pdf = cand
+                            if not is_conf_vendor:
+                                inline_pdf_url = f["inline_url"]
+                            break
+                    except ValueError:
+                        continue
             if abs_pdf:
+                break
+
+        if abs_pdf is None:
+            abs_pdf = self._resolve_scraped_pdf_abs(scraped, clean_bid)
+            if abs_pdf and not is_conf_vendor and is_admin:
                 try:
                     rel_to_tenders = self._tenders_rel(abs_pdf)
                     inline_pdf_url = f"/tenders/{rel_to_tenders}"
                 except ValueError:
                     inline_pdf_url = ""
 
-        embedded_annexures = extract_pdf_annexure_links(abs_pdf) if abs_pdf else []
-
-        is_conf_vendor = bool(
-            caller_user.get("role") == "vendor"
-            and primary_crm
-            and primary_crm.get("confidential_mode", 1)
-        )
-        analysis = (scraped or {}).get("analysis") if (is_admin and scraped) else (
-            primary_crm.get("analysis") if primary_crm and not is_conf_vendor else None
-        )
-        fin_rec = master_sheet_manager.get_record(clean_bid) if is_admin else None
-
         canonical_bid = (
-            (primary_crm or {}).get("bid_no")
+            (assignments[0] if assignments else {}).get("bid_no")
             or (scraped or {}).get("bid_no")
             or clean_bid
         )
-        title = (
+
+        # Build or load Vendor Technical Pack & deduplicated attachments
+        pack = self.repo.get_vendor_pack(canonical_bid)
+        pack_files = self.repo.list_vendor_pack_files(canonical_bid, vendor_only=False)
+        if pack is None or (abs_pdf and not pack_files and not pack.get("content_fingerprint")):
+            try:
+                pack = build_or_refresh_vendor_pack(
+                    self.repo,
+                    canonical_bid,
+                    scraped,
+                    abs_pdf,
+                    tenders_root=self._tenders_root(),
+                    use_agy=False,
+                    allow_network_download=bool(is_conf_vendor or is_admin),
+                )
+                pack_files = pack.get("pack_files") or self.repo.list_vendor_pack_files(canonical_bid, vendor_only=False)
+            except Exception as exc:
+                logger.warning("Vendor pack build warning for %s: %s", canonical_bid, exc)
+
+        # Enqueue background agy upgrade if not yet extracted via Antigravity CLI
+        if abs_pdf and (not pack or pack.get("extraction_source") != "agy"):
+            vendor_pack_worker.enqueue(canonical_bid, priority=2)
+
+        # Collect CRM dossier files (strictly excluding Main RFP for confidential vendors)
+        combined_files: list[dict[str, Any]] = []
+        seen_file_ids: set[int] = set()
+        for a in sanitized_assignments:
+            for f in a.get("files") or []:
+                if is_conf_vendor and f.get("file_kind") == "rfp":
+                    continue
+                if f["id"] not in seen_file_ids:
+                    seen_file_ids.add(f["id"])
+                    combined_files.append(f)
+
+        # Merge deduplicated vendor_pack_files when not already represented in combined_files
+        existing_shas = {f.get("sha256") for f in combined_files if f.get("sha256")}
+        for pf in pack_files:
+            if is_conf_vendor and not pf.get("vendor_visible", 1):
+                continue
+            if pf.get("sha256") and pf["sha256"] in existing_shas:
+                continue
+            combined_files.append(
+                {
+                    "id": f"vp_{pf['id']}",
+                    "pack_file_id": pf["id"],
+                    "filename": redact_bid_identifiers(pf["clean_filename"]) if is_conf_vendor else pf["clean_filename"],
+                    "original_filename": redact_bid_identifiers(pf["clean_filename"]) if is_conf_vendor else pf["original_filename"],
+                    "file_kind": pf["file_kind"],
+                    "mime_type": pf["mime_type"],
+                    "size_bytes": pf["size_bytes"],
+                    "sha256": pf["sha256"],
+                    "ai_description": pf.get("ai_description") or "",
+                    "duplicate_count": pf.get("duplicate_count", 1),
+                    "leak_flags": [] if is_conf_vendor else (pf.get("leak_flags") or []),
+                    "vendor_visible": pf.get("vendor_visible", 1),
+                    "inline_url": pf["inline_url"],
+                    "download_url": pf["download_url"],
+                    "source": "vendor_pack",
+                }
+            )
+
+        embedded_annexures = extract_pdf_annexure_links(abs_pdf) if (abs_pdf and not is_conf_vendor) else []
+        raw_analysis = (scraped or {}).get("analysis") or {}
+        if not raw_analysis and assignments and assignments[0].get("metadata_json"):
+            try:
+                raw_analysis = json.loads(assignments[0]["metadata_json"])
+            except ValueError:
+                raw_analysis = {}
+
+        est_val, est_is_approx = resolve_vendor_est_value(
+            scraped,
+            raw_analysis,
+            assignments[0] if assignments else None,
+        )
+        fin_rec = master_sheet_manager.get_record(canonical_bid) if is_admin else None
+        ref_code = (pack or {}).get("ref_code") or make_ref_code(canonical_bid)
+
+        raw_title = (
             (primary_crm or {}).get("title")
             or (scraped or {}).get("title")
-            or ((analysis or {}).get("primary_item") if isinstance(analysis, dict) else None)
-            or canonical_bid
+            or (raw_analysis.get("primary_item") if isinstance(raw_analysis, dict) else None)
+            or "Procurement Requirement"
         )
+        title = redact_bid_identifiers(str(raw_title)) if is_conf_vendor else str(raw_title)
         dept = (
             (primary_crm or {}).get("department")
             or (scraped or {}).get("department")
+            or (raw_analysis.get("buyer_dept") if isinstance(raw_analysis, dict) else "")
             or ""
         )
         org = (
             (primary_crm or {}).get("organisation")
-            or ((analysis or {}).get("buyer_org") if isinstance(analysis, dict) else None)
+            or (raw_analysis.get("buyer_org") if isinstance(raw_analysis, dict) else None)
             or dept
+        )
+        loc = (
+            (primary_crm or {}).get("location")
+            or (raw_analysis.get("consignee_state") if isinstance(raw_analysis, dict) else "")
+            or (scraped or {}).get("location")
+            or ""
+        )
+        wcat = (
+            (primary_crm or {}).get("work_category")
+            or (((raw_analysis.get("business_line") or {}).get("label")) if isinstance(raw_analysis, dict) else "")
+            or ((vendor_company or {}).get("category") if vendor_company else "")
+            or ""
+        )
+
+        vendor_pack_view = sanitize_vendor_pack_for_vendor(pack, pack_files)
+        admin_pack_view = (
+            {
+                **(pack or {}),
+                "ref_code": ref_code,
+                "files": pack_files,
+            }
+            if is_admin
+            else None
         )
 
         return {
-            "bid_no": canonical_bid,
+            "bid_no": "" if is_conf_vendor else canonical_bid,
+            "ref_code": ref_code,
             "title": title,
-            "department": dept,
-            "organisation": org,
-            "location": (primary_crm or {}).get("location") or ((analysis or {}).get("consignee_state") if isinstance(analysis, dict) else "") or "",
-            "work_category": (primary_crm or {}).get("work_category") or (((analysis or {}).get("business_line") or {}).get("label") if isinstance(analysis, dict) else "") or "",
+            "department": redact_bid_identifiers(str(dept)) if is_conf_vendor else dept,
+            "organisation": redact_bid_identifiers(str(org)) if is_conf_vendor else org,
+            "location": redact_bid_identifiers(str(loc)) if is_conf_vendor else loc,
+            "work_category": wcat,
+            "quantity": str((scraped or {}).get("quantity") or ""),
             "start_date": (primary_crm or {}).get("start_date") or (scraped or {}).get("start_date") or "",
             "end_date": (primary_crm or {}).get("end_date") or (scraped or {}).get("end_date") or "",
-            "emd_amount": None if is_conf_vendor else ((primary_crm or {}).get("emd_amount") if primary_crm else ((analysis or {}).get("emd_amount") if isinstance(analysis, dict) else None)),
-            "est_value_inr": None if is_conf_vendor else ((primary_crm or {}).get("est_value_inr") if primary_crm else ((analysis or {}).get("est_value_inr") if isinstance(analysis, dict) else None)),
+            "emd_amount": None if is_conf_vendor else ((assignments[0] if assignments else {}).get("emd_amount") if assignments else (raw_analysis.get("emd_amount") if isinstance(raw_analysis, dict) else None)),
+            "est_value_inr": est_val,
+            "est_value_estimated": est_is_approx,
             "status": (scraped or {}).get("status") or ((primary_crm or {}).get("stage") or "Pending Review"),
             "pdf_url": "" if is_conf_vendor else ((primary_crm or {}).get("pdf_url") or (scraped or {}).get("pdf_url") or ""),
-            "local_pdf_path": (scraped or {}).get("local_pdf_path") or ((primary_crm or {}).get("rfp_pdf_rel_path") or ""),
-            "inline_pdf_url": inline_pdf_url,
-            "local_pdf_url": inline_pdf_url,
-            "analysis": None if is_conf_vendor else analysis,
+            "local_pdf_path": "" if is_conf_vendor else ((scraped or {}).get("local_pdf_path") or ((primary_crm or {}).get("rfp_pdf_rel_path") or "")),
+            "inline_pdf_url": "" if is_conf_vendor else inline_pdf_url,
+            "local_pdf_url": "" if is_conf_vendor else inline_pdf_url,
+            "analysis": None if is_conf_vendor else raw_analysis,
+            "vendor_pack": vendor_pack_view,
+            "admin_vendor_pack": admin_pack_view,
             "crm_assignments": sanitized_assignments,
             "assignments": sanitized_assignments,
             "crm_tender": primary_crm,
             "crm_files": combined_files,
             "files": combined_files,
-            "embedded_annexures": [] if is_conf_vendor else embedded_annexures,
+            "embedded_annexures": embedded_annexures,
             "finalized": fin_rec,
             "sl_no": (primary_crm or {}).get("sl_no") or (fin_rec or {}).get("sl_no"),
         }
@@ -1250,6 +1433,12 @@ class CRMService:
         if not file_row:
             return None, None, "File not found."
 
+        is_conf_vendor = bool(
+            caller_user.get("role") == "vendor" and file_row.get("confidential_mode", 1)
+        )
+        if is_conf_vendor and file_row.get("file_kind") == "rfp":
+            return None, None, "Forbidden: primary RFP document is restricted in confidential vendor mode."
+
         try:
             self._check_company_access(
                 caller_user,
@@ -1271,7 +1460,54 @@ class CRMService:
         if not os.path.isfile(abs_path):
             return None, None, "File not found on disk."
 
+        if is_conf_vendor:
+            file_row = dict(file_row)
+            ext = os.path.splitext(file_row.get("filename") or "")[1]
+            clean_dl = redact_bid_identifiers(os.path.splitext(file_row.get("filename") or "")[0])
+            file_row["filename"] = sanitize_filename(f"{clean_dl or 'Document'}{ext}")
+
         return file_row, abs_path, None
+
+    def get_authorized_pack_file(
+        self, pack_file_id: int, caller_user: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, str | None, str | None]:
+        self.ensure_initialized(run_migration=False)
+        if not caller_user:
+            return None, None, "Forbidden: authentication required."
+
+        pf = self.repo.get_vendor_pack_file(pack_file_id)
+        if not pf:
+            return None, None, "File not found."
+        if pf.get("file_kind") == "rfp":
+            return None, None, "Forbidden: primary RFP document is restricted."
+
+        if not self._is_admin(caller_user):
+            if not pf.get("vendor_visible", 1):
+                return None, None, "Forbidden: document is hidden from vendor view."
+            try:
+                check_vendor_can_view_bid(self, caller_user, pf["bid_no"])
+            except (PermissionError, LookupError) as exc:
+                return None, None, str(exc)
+
+        try:
+            abs_path = self._safe_tenders_join(*pf["rel_path"].split("/"))
+        except ValueError:
+            return None, None, "File not found."
+
+        if not os.path.isfile(abs_path):
+            return None, None, "File not found on disk."
+
+        pf_out = dict(pf)
+        pf_out["filename"] = redact_bid_identifiers(pf.get("clean_filename") or "") or "Document.pdf"
+        return pf_out, abs_path, None
+
+    def preview_pack_csv_file(
+        self, pack_file_id: int, caller_user: dict[str, Any], max_rows: int = 100
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        pf, abs_path, err = self.get_authorized_pack_file(pack_file_id, caller_user)
+        if err or not pf or not abs_path:
+            return None, err or "File not found."
+        return self._read_csv_preview_from_path(int(pack_file_id), pf["filename"], abs_path, max_rows=max_rows)
 
     def preview_csv_file(
         self, file_id: int, caller_user: dict[str, Any], max_rows: int = 100
@@ -1279,7 +1515,12 @@ class CRMService:
         file_row, abs_path, err = self.get_authorized_file(file_id, caller_user)
         if err or not file_row or not abs_path:
             return None, err or "File not found."
+        display_name = file_row.get("filename") or os.path.basename(abs_path)
+        return self._read_csv_preview_from_path(int(file_id), display_name, abs_path, max_rows=max_rows)
 
+    def _read_csv_preview_from_path(
+        self, file_id: int, display_name: str, abs_path: str, max_rows: int = 100
+    ) -> tuple[dict[str, Any] | None, str | None]:
         if not abs_path.lower().endswith(".csv"):
             return None, "CSV preview is only available for .csv files."
 
@@ -1310,7 +1551,7 @@ class CRMService:
             return (
                 {
                     "file_id": int(file_id),
-                    "filename": file_row.get("original_filename") or file_row["filename"],
+                    "filename": display_name,
                     "headers": headers,
                     "rows": rows,
                     "total_rows": total_data_rows,
@@ -1321,6 +1562,87 @@ class CRMService:
         except OSError as exc:
             return None, f"Could not read CSV file: {exc}"
 
+    def list_vendor_feed(
+        self,
+        caller_user: dict[str, Any],
+        *,
+        company_id: str | None = None,
+        window: str = "selected",
+        q: str = "",
+        vendor_decision: str = "",
+        deadline_scope: str = "realistic",
+    ) -> dict[str, Any]:
+        return build_company_vendor_feed(
+            self,
+            caller_user,
+            company_id=company_id,
+            window=window,
+            q=q,
+            vendor_decision=vendor_decision,
+            deadline_scope=deadline_scope,
+        )
+
+    def submit_vendor_feed_decision(
+        self,
+        identifier: str,
+        caller_user: dict[str, Any],
+        vendor_decision: str,
+        vendor_remarks: str = "",
+        company_id: str | None = None,
+    ) -> dict[str, Any]:
+        return submit_vendor_feed_decision(
+            self,
+            identifier,
+            caller_user,
+            vendor_decision=vendor_decision,
+            vendor_remarks=vendor_remarks,
+            company_id=company_id,
+        )
+
+    def extract_vendor_pack_for_bid(
+        self,
+        identifier: str,
+        *,
+        use_agy: bool = True,
+        force_agy: bool = False,
+    ) -> dict[str, Any]:
+        self.ensure_initialized()
+        bid_no = resolve_identifier_to_bid_no(self, identifier)
+        if not bid_no:
+            raise LookupError("Tender not found.")
+        scraped, _ = self._get_scraped_record(bid_no)
+        abs_pdf = self._resolve_scraped_pdf_abs(scraped, bid_no)
+        if abs_pdf is None:
+            for a in self.repo.get_assignments_for_bid(bid_no):
+                if a.get("rfp_pdf_rel_path"):
+                    try:
+                        cand = self._safe_tenders_join(*a["rfp_pdf_rel_path"].split("/"))
+                        if os.path.isfile(cand):
+                            abs_pdf = cand
+                            break
+                    except ValueError:
+                        continue
+        return build_or_refresh_vendor_pack(
+            self.repo,
+            bid_no,
+            scraped,
+            abs_pdf,
+            tenders_root=self._tenders_root(),
+            use_agy=use_agy,
+            force_agy=force_agy,
+            allow_network_download=True,
+        )
+
+    def set_pack_file_visibility(self, pack_file_id: int, vendor_visible: bool) -> dict[str, Any]:
+        self.ensure_initialized(run_migration=False)
+        updated = self.repo.set_vendor_pack_file_visibility(pack_file_id, vendor_visible)
+        if not updated:
+            raise LookupError("Vendor pack file not found.")
+        return updated
+
+    def sync_dell_shortlist(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return ingest_dell_shortlist_sync(self, payload)
+
     def _generate_company_excel_internal(
         self,
         company_id: str,
@@ -1328,6 +1650,7 @@ class CRMService:
         subfolder_id: int | None = None,
         subfolder_slug: str | None = None,
         confidential_view: bool = False,
+        deadline_scope: str = "",
     ) -> str | None:
         company = self.repo.get_company(company_id)
         if not company:
@@ -1341,6 +1664,11 @@ class CRMService:
             subfolder_id=subfolder_id,
             subfolder_slug=subfolder_slug,
         )
+        if deadline_scope:
+            now = datetime.datetime.now()
+            rows = [
+                r for r in rows if matches_deadline_scope(r.get("end_date") or "", deadline_scope, now=now)
+            ]
 
         wb = openpyxl.Workbook()
         ws = wb.active
@@ -1364,13 +1692,17 @@ class CRMService:
         if confidential_view:
             columns = [
                 ("SL. NO", 10),
-                ("FOLDER", 18),
-                ("ITEM / WORK DESCRIPTION", 52),
-                ("CATEGORY", 24),
+                ("REF CODE", 16),
+                ("FOLDER", 16),
+                ("ITEM / WORK DESCRIPTION", 48),
+                ("MINISTRY / ORGANISATION", 32),
+                ("CITY / STATE", 18),
+                ("EST. BID VALUE (INR)", 20),
+                ("CATEGORY", 22),
                 ("END DATE", 18),
-                ("FILES", 12),
+                ("DOCS", 10),
                 ("PARTICIPATE OR NOT", 20),
-                ("REMARKS", 34),
+                ("REMARKS", 32),
             ]
         else:
             columns = [
@@ -1421,13 +1753,26 @@ class CRMService:
         for r_idx, item in enumerate(rows, start=3):
             ws.row_dimensions[r_idx].height = 30
             if confidential_view:
+                raw_meta = item.get("metadata_json") or "{}"
+                try:
+                    parsed_an = json.loads(raw_meta) if isinstance(raw_meta, str) else {}
+                except ValueError:
+                    parsed_an = {}
+                est_val, _ = resolve_vendor_est_value(None, parsed_an, item)
+                non_rfp_count = sum(
+                    1 for f in (item.get("files") or []) if f.get("file_kind") != "rfp"
+                )
                 vals = [
                     item.get("sl_no") or (r_idx - 2),
+                    make_ref_code(str(item.get("bid_no") or "")),
                     item.get("subfolder_name") or item.get("subfolder_slug") or "",
-                    item.get("title") or "",
+                    redact_bid_identifiers(str(item.get("title") or "")),
+                    redact_bid_identifiers(str(item.get("organisation") or item.get("department") or "")),
+                    redact_bid_identifiers(str(item.get("location") or parsed_an.get("consignee_state") or "")),
+                    est_val,
                     item.get("work_category") or "",
                     item.get("end_date") or "",
-                    len(item.get("files") or []),
+                    non_rfp_count,
                     item.get("vendor_decision") or "pending",
                     item.get("vendor_remarks") or "",
                 ]
@@ -1489,6 +1834,7 @@ class CRMService:
         company_id: str,
         caller_user: dict[str, Any],
         subfolder_id: int | None = None,
+        deadline_scope: str = "",
     ) -> str:
         self.ensure_initialized()
         company = self.repo.get_company(company_id)
@@ -1520,6 +1866,7 @@ class CRMService:
             subfolder_id=subfolder_id,
             subfolder_slug=scope_slug,
             confidential_view=confidential_view,
+            deadline_scope=(deadline_scope or "").strip().lower(),
         )
         if not out_abs or not os.path.isfile(out_abs):
             raise RuntimeError("Failed generating company Excel export.")

@@ -14,18 +14,26 @@
     "value_multiplier": 20
   },
   "date_window": {
-    "full_credit_days": 14,
     "min_days": 7,
+    "full_credit_days": 14,
     "min_days_to_bid": 5
   },
-  "dates": {"stale_start_penalty": false, "stale_start_days": 30},
-  "analysis": {"max_pdf_pages": 40},
-  "search": {"max_workers": 5},
+  "dates": {
+    "stale_start_penalty": false,
+    "stale_start_days": 30
+  },
+  "analysis": {
+    "max_pdf_pages": 40
+  },
+  "search": {
+    "max_workers": 3
+  },
   "epbg": {
     "free_threshold_pct": 3,
     "max_penalty_pct": 10
   },
   "unknown_subscore": 0.5,
+  "no_relaxation_floor": 0.5,
   "status_thresholds": {
     "shortlist_min": 75,
     "reject_max": 40
@@ -35,12 +43,28 @@
       "relevance": 3,
       "serviceability": 1,
       "value_fit": 1,
-      "buyer_affinity": 0,
+      "buyer_affinity": 0.75,
       "eligibility_factor": 2
     },
     "fit_min": 65,
+    "review_band": 8,
     "unknown_buyer_subscore": 0.4,
     "turnover_gap_subscore": 0.3,
-    "weak_relevance_subscore": 0.5
+    "weak_relevance_subscore": 0.5,
+    "omnibus_min_items": 8,
+    "omnibus_min_match_ratio": 0.34,
+    "lone_acronym_max_len": 3
+  },
+  "priority": {
+    "fit_weight": 0.6,
+    "risk_weight": 0.4,
+    "exemption_boost": 1.1
+  },
+  "download_policy": {
+    "skip_zero_relevance_download": true,
+    "download_workers": 4,
+    "analysis_workers": 0,
+    "download_timeout": 15,
+    "max_browser_fallbacks": 25
   }
 }

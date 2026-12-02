@@ -147,7 +147,13 @@ def start_scrape_session() -> str:
     paths.ensure_dirs()
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     session_path = os.path.join(paths.SCRAPE_LOGS_DIR, f"scrape-{stamp}.log")
-    handler = logging.FileHandler(session_path, encoding="utf-8")
+    try:
+        handler = logging.FileHandler(session_path, encoding="utf-8")
+    except OSError as exc:
+        get_logger().warning("Per-scrape session log unavailable (%s); using memory buffer.", exc)
+        _current_session_handler = None
+        _current_session_path = None
+        return session_path
     handler.setLevel(logging.DEBUG)
     handler.setFormatter(
         logging.Formatter(

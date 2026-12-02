@@ -4,6 +4,7 @@ import logging
 import threading
 
 from flask import Blueprint, current_app, jsonify, request, send_from_directory
+from werkzeug.exceptions import RequestEntityTooLarge
 
 import logging_setup
 import paths
@@ -11,9 +12,12 @@ import scraper
 from gemsentry import tender_view
 from gemsentry import storage
 from gemsentry.sources import annotate_sources
+from gemsentry.gem_import import MAX_UPLOAD_BYTES as MAX_GEM_IMPORT_BYTES
+from gemsentry.gem_import import GemImportError, read_gem_upload
+from gemsentry.sources.gem.policy import GEM_MANUAL_IMPORT_NOTICE, GEM_MODE
 from gemsentry.web.context import (
     JOB_RUNNING, OUTCOME_FAILED, OUTCOME_SUCCEEDED, _gzip_if_accepted, add_log,
-    begin_job, fail, finish_job, normalize_scrape_payload, run_scraper_id_thread,
+    begin_job, fail, finish_job, normalize_scrape_payload, run_gem_import_thread,
     run_scraper_thread, scrape_status, source_registry, status_lock,
     tenders_cache,
 )
@@ -121,6 +125,8 @@ def get_status():
             "logs": logs,
             "log_session_path": session_rel,
             "log_count": len(logs),
+            "gem_mode": GEM_MODE,
+            "gem_notice": GEM_MANUAL_IMPORT_NOTICE,
         })
 
 
@@ -141,10 +147,7 @@ def trigger_scrape():
 
     thread = threading.Thread(
         target=run_scraper_thread,
-        args=(
-            params["keywords"], params["max_pages"], params["sort_order"],
-            params["target_count"], params["min_days_left"], params["max_days_left"],
-        ),
+        args=(params["keywords"], params["max_pages"]),
         daemon=True,
     )
     thread.start()
@@ -154,27 +157,45 @@ def trigger_scrape():
 
 @tenders_bp.route("/api/scrape/id", methods=["POST"])
 def trigger_scrape_id():
-    global scrape_status
+    """Fetching a bid from GeM by ID is gone: GeM blocks automated access."""
+    return jsonify({"error": GEM_MANUAL_IMPORT_NOTICE, "gem_mode": GEM_MODE}), 410
+
+
+@tenders_bp.route("/api/gem/import", methods=["POST"])
+def trigger_gem_import():
+    """Import GeM bid PDFs (a .zip or one .pdf) downloaded in the user's browser."""
+    too_large = jsonify({"error": f"Upload exceeds {MAX_GEM_IMPORT_BYTES // (1024 * 1024)} MB."}), 413
+    limit = MAX_GEM_IMPORT_BYTES + 1024 * 1024  # room for the multipart envelope
+    if request.content_length and request.content_length > limit:
+        return too_large
+    # Also caps chunked bodies (no Content-Length) while Werkzeug parses the form.
+    request.max_content_length = limit
+    try:
+        uploaded = request.files.get("file")
+    except RequestEntityTooLarge:
+        return too_large
+    if uploaded is None or not (uploaded.filename or "").strip():
+        return jsonify({"error": "Choose a .zip of GeM bid PDFs or a single .pdf to import."}), 400
+
+    data = uploaded.read(MAX_GEM_IMPORT_BYTES + 1)
+    try:
+        pdfs, skipped = read_gem_upload(uploaded.filename, data)
+    except GemImportError as exc:
+        return jsonify({"error": str(exc)}), 400
+    if not pdfs:
+        return jsonify({
+            "error": "The upload contains no PDF files.",
+            "skipped": [{"file": name, "reason": reason} for name, reason in skipped],
+        }), 400
+
     with status_lock:
         if scrape_status["status"] == JOB_RUNNING:
-            return jsonify({"error": "Scraper is already running."}), 400
+            return jsonify({"error": "Another job is running. Try the import again when it finishes."}), 409
+        begin_job("gem_import")
 
-        data = request.json or {}
-        bid_id = data.get("bid_id")
-
-        if not bid_id:
-            return jsonify({"error": "No Bid ID provided."}), 400
-
-        begin_job("single_bid")
-
-    thread = threading.Thread(
-        target=run_scraper_id_thread,
-        args=(bid_id,),
-        daemon=True,
-    )
+    thread = threading.Thread(target=run_gem_import_thread, args=(pdfs, skipped), daemon=True)
     thread.start()
-
-    return jsonify({"message": "Single bid scraper started successfully."})
+    return jsonify({"message": f"Importing {len(pdfs)} GeM PDF(s)...", "pdf_count": len(pdfs)}), 202
 
 
 @tenders_bp.route("/api/tenders/status", methods=["POST"])

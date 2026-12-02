@@ -87,8 +87,11 @@ class HtmlTableAdapter(BaseAdapter):
                 continue
             if not tender or not tender.get("tender_id"):
                 continue
-            if not self.matches_keywords(self.row_haystack(tender), keywords_lower):
+            haystack = self.row_haystack(tender)
+            if not self.matches_keywords(haystack, keywords_lower):
                 continue
+            if keywords_lower:
+                tender["matched_keywords"] = self.matched_keywords(haystack, keywords_lower)
             if tender["tender_id"] in seen:
                 continue
             seen.add(tender["tender_id"])

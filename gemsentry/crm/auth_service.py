@@ -345,22 +345,23 @@ class CRMAuthService:
 
         raw_password = payload.get("password")
         password_changed = False
-        if raw_password is not None and str(raw_password) != "":
-            password_hash = self.hash_password(str(raw_password))
-            password_changed = True
-        else:
-            password_hash = (existing.get("password_hash") or "") if existing else ""
-
-        saved = repo.upsert_user({
+        upsert_payload: dict = {
             "id": user_id,
             "username": username,
             "display_name": display_name,
             "role": role,
             "company_id": company_id,
             "subfolder_scope": subfolder_scope,
-            "password_hash": password_hash,
             "is_active": is_active,
-        })
+        }
+        if raw_password is not None and str(raw_password) != "":
+            password_hash = self.hash_password(str(raw_password))
+            upsert_payload["password_hash"] = password_hash
+            password_changed = True
+        elif existing is None:
+            upsert_payload["password_hash"] = ""
+
+        saved = repo.upsert_user(upsert_payload)
 
         if password_changed or is_active == 0:
             target_id = saved.get("id", user_id) if isinstance(saved, dict) else user_id
@@ -378,8 +379,18 @@ class CRMAuthService:
                 "subfolder_scope": subfolder_scope,
                 "is_active": is_active,
             }
-        sanitized["has_password"] = bool(password_hash)
+        if password_changed:
+            sanitized["has_password"] = True
+        elif isinstance(saved, dict) and "has_password" in saved:
+            sanitized["has_password"] = bool(saved["has_password"])
+        elif existing is not None and "has_password" in existing:
+            sanitized["has_password"] = bool(existing["has_password"])
         return sanitized
+
+    def delete_user_account(self, user_id: int | str) -> bool:
+        self._ensure_ready()
+        repo = self._get_repo()
+        return bool(repo.delete_user(user_id))
 
 
 crm_auth_service = CRMAuthService()

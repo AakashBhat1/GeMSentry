@@ -69,7 +69,7 @@ from gemsentry.sources.gem.client import (
     is_gem_url, _SSL_CTX, fetch_keyword_bids_api
 )
 from gemsentry.pipeline import (
-    scrape, scrape_single_bid, ingest_external_tenders, plan_downloads
+    scrape, ingest_external_tenders, plan_downloads
 )
 
 __all__ = [
@@ -100,7 +100,7 @@ __all__ = [
     "parse_yes_no_field", "plan_downloads", "profile_for_workspace", "rederive_analysis",
     "relaxation_granted", "rescore_metadata", "rescore_tender", "sanitize_filename",
     "sanitize_folder_name", "save_company_profile", "save_metadata", "save_scoring_config",
-    "scoring_fingerprint", "scrape", "scrape_single_bid", "select_sort_order",
+    "scoring_fingerprint", "scrape", "select_sort_order",
     "split_bid_items", "status_from_recommendation", "status_from_score", "today_iso",
     "validate_company_profile", "validate_scoring_config", "workspace_label",
     "workspace_paths"

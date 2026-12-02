@@ -11,7 +11,7 @@ from pypdf import PdfWriter
 
 import app
 import paths
-from gemsentry import cli, pipeline, storage
+from gemsentry import cli
 from gemsentry.analysis import analyze_rfp_pdf
 from gemsentry.defaults import DEFAULT_COMPANY_PROFILE, DEFAULT_SCORING_CONFIG
 from gemsentry.scoring.dates import evaluate_date_window
@@ -146,103 +146,58 @@ def test_403_stops_shared_search_workers(monkeypatch):
     assert len(calls) == 1
 
 
-def test_blocked_keyword_saves_completed_results_and_continues_external_portals(
-    tmp_path, monkeypatch,
-):
-    tender = {
-        "bid_no": "GEM/2026/B/88", "title": "Radar supply", "quantity": "1",
-        "department": "Defence", "start_date": "01-09-2026",
-        "end_date": "30-12-2026", "keyword": "A", "downloaded": False,
-        "local_pdf_path": "", "pdf_url": "", "status": "Pending Review",
-    }
+class _FakeRegistry:
+    def __init__(self, result=None, error=None):
+        self.result, self.error, self.calls = result or [], error, []
 
-    class FakePage:
-        def goto(self, *_args, **_kwargs):
-            pass
-        def wait_for_timeout(self, *_args):
-            pass
+    def __call__(self):
+        return self
 
-    class FakeContext:
-        def add_init_script(self, *_args):
-            pass
-        def new_page(self):
-            return FakePage()
-        def cookies(self):
-            return []
-
-    class FakeBrowser:
-        def new_context(self, **_kwargs):
-            return FakeContext()
-        def close(self):
-            pass
-
-    class FakePlaywright:
-        def __enter__(self):
-            return SimpleNamespace(chromium=SimpleNamespace(
-                launch=lambda **_kwargs: FakeBrowser()))
-        def __exit__(self, *_args):
-            pass
-
-    def search(keyword, *_args, stop_event=None, **_kwargs):
-        if keyword == "A":
-            return [tender.copy()]
-        error = urllib.error.HTTPError("https://gem.gov.in", 403,
-                                       "forbidden", {}, None)
-        raise gem_client.SessionBlocked() from error
-
-    monkeypatch.setattr(pipeline, "sync_playwright", FakePlaywright)
-    monkeypatch.setattr(pipeline, "fetch_keyword_bids_api", search)
-    monkeypatch.setattr(pipeline, "load_company_profile", lambda: {})
-    monkeypatch.setattr(pipeline, "get_active_workspace", lambda _profile: "")
-    monkeypatch.setattr(pipeline, "workspace_paths",
-                        lambda _workspace="": (str(tmp_path), str(tmp_path / "downloads")))
-    monkeypatch.setattr(pipeline.paths, "ensure_dirs", lambda: None)
-    monkeypatch.setattr(pipeline, "load_existing_metadata", lambda _dir: {})
-    monkeypatch.setattr(pipeline, "build_search_plan", lambda kw, profile=None:
-                        SimpleNamespace(concept_id=None, canonical_keyword=kw))
-    monkeypatch.setattr(pipeline, "plan_downloads", lambda *_args, **_kwargs: ([], []))
-    monkeypatch.setattr(pipeline, "auto_export_summary", lambda *_args: None)
-
-    external_calls = []
-    monkeypatch.setattr(context.source_registry, "reload_sources", lambda: None)
-    monkeypatch.setattr(context.source_registry, "runnable_adapters",
-                        lambda: [SimpleNamespace(name="defproc")])
-    monkeypatch.setattr(context.source_registry, "fetch_from_all_active",
-                        lambda *_args, **_kwargs: external_calls.append(1) or [])
-    monkeypatch.setattr(context.live_excel_manager, "on_scrape_completed", lambda: None)
-    monkeypatch.setattr(context, "expand_keywords", lambda keywords: keywords)
-
-    context.begin_job("scrape")
-    context.run_scraper_thread(["A", "B"], 1, "Bid-Start-Date-Latest")
-
-    assert tender["bid_no"] in storage.load_existing_metadata(str(tmp_path))
-    assert context.scrape_status["outcome"] == context.OUTCOME_PARTIAL
-    assert context.scrape_status["warnings"] == [
-        "GeM session blocked, results incomplete"
-    ]
-    assert context.scrape_status["new_count"] == 1
-    assert external_calls == [1]
-
-
-def test_cli_returns_two_and_logs_blocked_session(monkeypatch):
-    logged = []
-
-    def scrape_with_warning(**kwargs):
-        kwargs["warnings"].append("GeM session blocked, results incomplete")
-        return [], 0
-
-    monkeypatch.setattr(cli, "scrape", scrape_with_warning)
-    monkeypatch.setattr(cli.logger, "error", lambda message, warning: logged.append(warning))
-    assert cli.main(["--keywords", "radar"]) == 2
-    assert logged == ["GeM session blocked, results incomplete"]
-    assert cli.main(["--keywords", "radar", "--min-days-left", "1"]) == 2
+    def fetch_from_all_active(self, keywords, max_pages):
+        self.calls.append((list(keywords), max_pages))
+        if self.error:
+            raise self.error
+        return self.result
 
 
 def test_cli_clean_and_filter_only_runs_return_zero(monkeypatch):
+    registry = _FakeRegistry()
     monkeypatch.setattr(cli, "scrape", lambda **_kwargs: ([], 0))
+    monkeypatch.setattr(cli, "SourceRegistry", registry)
     monkeypatch.setattr(cli, "load_existing_metadata", lambda: {})
     assert cli.main(["--keywords", "radar"]) == 0
     assert cli.main(["--filter-only"]) == 0
+    assert len(registry.calls) == 1
+
+
+def test_cli_always_runs_non_gem_portals_and_accepts_old_gem_flags(monkeypatch):
+    registry = _FakeRegistry(result=[{"tender_id": "BHEL-1"}])
+    ingested = []
+    monkeypatch.setattr(cli, "scrape", lambda **_kwargs: ([], 0))
+    monkeypatch.setattr(cli, "SourceRegistry", registry)
+    monkeypatch.setattr(cli, "ingest_external_tenders", lambda items, fetch_pdfs: ingested.append(items))
+    monkeypatch.setattr(cli, "load_existing_metadata", lambda: {})
+
+    # Flags an existing scheduled task may still pass must not break the run.
+    code = cli.main([
+        "--keywords", "radar", "--pages", "3", "--sort", "Bid-End-Date-Latest",
+        "--target-per-keyword", "5", "--include-external",
+    ])
+
+    assert code == 0
+    assert registry.calls and registry.calls[0][1] == 3
+    assert ingested == [[{"tender_id": "BHEL-1"}]]
+
+
+def test_cli_returns_two_when_a_portal_fails(monkeypatch):
+    logged = []
+    monkeypatch.setattr(cli, "scrape", lambda **_kwargs: ([], 0))
+    monkeypatch.setattr(cli, "SourceRegistry", _FakeRegistry(error=RuntimeError("CPPP down")))
+    monkeypatch.setattr(cli, "load_existing_metadata", lambda: {})
+    monkeypatch.setattr(cli.logger, "error", lambda _fmt, warning: logged.append(warning))
+
+    assert cli.main(["--keywords", "radar"]) == 2
+    assert logged == ["External portal search did not complete: CPPP down"]
 
 
 def test_non_json_search_response_blocks_session(monkeypatch):
@@ -297,3 +252,102 @@ def test_scrape_rejects_text_plain_and_cross_site_fetch_metadata(no_auth_client)
                                content_type="text/plain").status_code == 415
     assert no_auth_client.post("/api/scrape", json={"keywords": ["radar"]},
                                headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+
+
+# --- GeM is manual-import only ----------------------------------------------
+
+def test_single_bid_fetch_from_gem_is_gone(no_auth_client):
+    resp = no_auth_client.post("/api/scrape/id", json={"bid_id": "GEM/2026/B/1"})
+
+    assert resp.status_code == 410
+    assert "manual-import only" in resp.get_json()["error"]
+
+
+def test_status_reports_gem_manual_import_mode(no_auth_client):
+    data = no_auth_client.get("/api/status").get_json()
+
+    assert data["gem_mode"] == "manual_import"
+    assert "Import GeM PDFs" in data["gem_notice"]
+
+
+def _upload(client, name, body):
+    import io as _io
+
+    return client.post(
+        "/api/gem/import",
+        data={"file": (_io.BytesIO(body), name)},
+        content_type="multipart/form-data",
+    )
+
+
+def test_gem_import_starts_a_job_for_a_valid_pdf(no_auth_client):
+    resp = _upload(no_auth_client, "GeM-Bidding-1.pdf", b"%PDF-1.4 bid")
+
+    assert resp.status_code == 202
+    assert resp.get_json()["pdf_count"] == 1
+    assert context.scrape_status["status"] == context.JOB_RUNNING
+    assert context.scrape_status["job"] == "gem_import"
+
+
+@pytest.mark.parametrize("name, body, fragment", [
+    ("bids.rar", b"Rar!", "Upload a .zip"),
+    ("bid.pdf", b"<html>login</html>", "not a PDF"),
+])
+def test_gem_import_rejects_bad_uploads(no_auth_client, name, body, fragment):
+    resp = _upload(no_auth_client, name, body)
+
+    assert resp.status_code == 400
+    assert fragment in resp.get_json()["error"]
+    assert context.scrape_status["status"] == context.JOB_IDLE
+
+
+def test_gem_import_without_file_is_rejected(no_auth_client):
+    resp = no_auth_client.post("/api/gem/import", data={}, content_type="multipart/form-data")
+
+    assert resp.status_code == 400
+
+
+def test_gem_import_refuses_while_another_job_runs(no_auth_client):
+    context.scrape_status["status"] = context.JOB_RUNNING
+
+    resp = _upload(no_auth_client, "GeM-Bidding-1.pdf", b"%PDF-1.4 bid")
+
+    assert resp.status_code == 409
+
+
+def test_gem_import_rejects_cross_site_upload(no_auth_client):
+    import io as _io
+
+    resp = no_auth_client.post(
+        "/api/gem/import",
+        data={"file": (_io.BytesIO(b"%PDF-1.4"), "a.pdf")},
+        content_type="multipart/form-data",
+        headers={"Origin": "https://attacker.example"},
+    )
+
+    assert resp.status_code == 403
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_gem_import_caps_request_size(no_auth_client, monkeypatch, chunked):
+    import io as _io
+
+    from werkzeug.datastructures import FileStorage
+    from werkzeug.test import encode_multipart
+
+    monkeypatch.setattr(tenders, "MAX_GEM_IMPORT_BYTES", 10)
+    pdf = b"%PDF-1.4" + b"0" * (2 * 1024 * 1024)
+    if chunked:
+        # No Content-Length header: only the parser-level cap can stop it.
+        boundary, body = encode_multipart({"file": FileStorage(_io.BytesIO(pdf), filename="a.pdf")})
+        resp = no_auth_client.post(
+            "/api/gem/import",
+            input_stream=_io.BytesIO(body),
+            content_type=f"multipart/form-data; boundary={boundary}",
+            environ_overrides={"wsgi.input_terminated": True},
+        )
+    else:
+        resp = _upload(no_auth_client, "a.pdf", pdf)
+
+    assert resp.status_code == 413
+    assert context.scrape_status["status"] == context.JOB_IDLE

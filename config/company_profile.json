@@ -38,7 +38,11 @@
         "quadcopter",
         "multirotor",
         "aerostat",
-        "gis"
+        "gis",
+        "anti drone",
+        "counter drone",
+        "drone detection",
+        "rpas"
       ],
       "keywords": [
         "drone",
@@ -51,7 +55,14 @@
         "gis",
         "mapping",
         "surveillance",
-        "reconnaissance"
+        "reconnaissance",
+        "anti drone",
+        "counter drone",
+        "drone detection",
+        "unmanned aerial vehicle",
+        "rpas",
+        "agricultural drone",
+        "kisan drone"
       ],
       "exclude_keywords": [
         "manpower",
@@ -69,6 +80,7 @@
       "priority": 1,
       "strong_keywords": [
         "power supply",
+        "power supply repair",
         "rectifier",
         "lvpsu",
         "hvpsu",
@@ -80,6 +92,8 @@
       ],
       "keywords": [
         "power supply",
+        "power supply repair",
+        "control panel",
         "ac-dc",
         "ac dc",
         "rectifier",
@@ -131,12 +145,21 @@
         "e-governance",
         "e governance",
         "plc",
-        "iot"
+        "iot",
+        "thermal imaging",
+        "avionics",
+        "avionics repair"
       ],
       "keywords": [
         "artificial intelligence",
         "ai based",
         "ai-based",
+        "ai enabled",
+        "thermal imaging",
+        "image processing",
+        "avionics",
+        "avionics repair",
+        "embedded design",
         "software",
         "server",
         "radar",
@@ -335,6 +358,7 @@
       "strong_keywords": [
         "wiring harness",
         "printed circuit board",
+        "pcb repair",
         "smps",
         "pcb",
         "fuse"
@@ -356,6 +380,7 @@
         "limit switch",
         "servo motor",
         "pcb",
+        "pcb repair",
         "printed circuit board",
         "diode",
         "transistor",
@@ -751,14 +776,45 @@
         "customer survey",
         "satisfaction survey"
       ]
+    },
+    {
+      "id": "indigenisation",
+      "label": "Indigenisation / Make in India",
+      "priority": 1,
+      "strong_keywords": [
+        "indigenisation",
+        "indigenization",
+        "indigenous development",
+        "import substitution"
+      ],
+      "keywords": [
+        "indigenous",
+        "indigenisation",
+        "indigenization",
+        "indigenous development",
+        "indigenously developed",
+        "make in india",
+        "import substitution",
+        "reverse engineering",
+        "development of prototype"
+      ],
+      "exclude_keywords": [
+        "manpower",
+        "housekeeping",
+        "deputation",
+        "security guard",
+        "sanitation",
+        "catering",
+        "facility management"
+      ]
     }
   ],
   "buyer_affinity": {},
   "value_preference": {
-    "sweet_min_inr": 60000,
-    "sweet_max_inr": 200000
+    "sweet_min_inr": 500000,
+    "sweet_max_inr": null
   },
-  "active_preset": "small_supply",
+  "active_preset": "main",
   "value_presets": {
     "main": {
       "label": "Main (₹5L+)",

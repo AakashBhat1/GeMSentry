@@ -7,7 +7,6 @@ import json
 import os
 import sys
 import zipfile
-from typing import Any
 
 import openpyxl
 import pypdf
@@ -212,7 +211,8 @@ def test_repository_seed_users_sessions_and_dynamic_db_path(isolated_env, monkey
     # Users must NEVER expose password_hash in list_users / get_user_by_id / upsert_user
     users = repo.list_users()
     usernames = {u["username"] for u in users}
-    assert {"etspl", "hanmars", "sandeep", "rajiv_mital", "rajiv_tyagi", "watchdogs", "mangesh"}.issubset(usernames)
+    assert {"etspl", "hanmars", "sandeep", "dylog", "rajiv_tyagi", "watchdogs", "mangesh"}.issubset(usernames)
+    assert "rajiv_mital" not in usernames
     for u in users:
         assert "password_hash" not in u
         assert u["has_password"] is False
@@ -301,69 +301,21 @@ def test_annexure_link_extraction_and_ssrf_guards(tmp_path, monkeypatch):
     assert classify_local_filename("1785212402.pdf", primary_bid_filename="GEM_2026_B_7842120.pdf") == "annexure"
     assert classify_local_filename("notes.txt", primary_bid_filename="GEM_2026_B_7842120.pdf") == "other"
 
-    # Mock HTTP session to verify redirect host validation & byte cap enforcement
-    class FakeResponse:
-        def __init__(self, status_code: int, body: bytes = b"", headers: dict[str, str] | None = None):
-            self.status_code = status_code
-            self._body = body
-            self.headers = headers or {}
+    # GeM annexures are manual-import only: the downloader makes no request
+    # and tells the caller why, instead of failing against GeM's bot check.
+    import socket
 
-        def iter_content(self, chunk_size: int = 65536):
-            for i in range(0, len(self._body), chunk_size):
-                yield self._body[i : i + chunk_size]
+    def _refuse(*_a, **_k):
+        raise AssertionError("download_gem_annexures must not touch the network")
 
-        def close(self):
-            pass
-
-    class FakeSession:
-        def __init__(self):
-            self.verify = None
-            self.headers: dict[str, str] = {}
-            self.calls: list[tuple[str, Any]] = []
-
-        def get(self, url: str, **kwargs):
-            self.calls.append((url, kwargs.get("verify")))
-            if "good_spec" in url:
-                return FakeResponse(200, b"%PDF-1.4 spec content", {"Content-Type": "application/pdf"})
-            if "evil_redirect" in url:
-                return FakeResponse(302, b"", {"Location": "http://169.254.169.254/latest/meta-data"})
-            if "safe_redirect" in url:
-                return FakeResponse(302, b"", {"Location": "https://mkp.gem.gov.in/final_boq.csv"})
-            if "final_boq.csv" in url:
-                return FakeResponse(200, b"Item,Qty\nDrone,4\n", {"Content-Type": "text/csv"})
-            if "huge_file" in url:
-                return FakeResponse(200, b"X" * 2048, {"Content-Type": "application/pdf"})
-            return FakeResponse(404)
-
-        def close(self):
-            pass
-
-    fake_session = FakeSession()
-    import gemsentry.crm.annexures as ann_mod
-
-    monkeypatch.setattr(ann_mod, "_create_verified_session", lambda: fake_session)
-
+    monkeypatch.setattr(socket, "create_connection", _refuse)
     dest = tmp_path / "dl_dossier"
     saved, warnings = download_gem_annexures(
-        [
-            "https://mkp.gem.gov.in/docs/good_spec.pdf",
-            "https://mkp.gem.gov.in/docs/evil_redirect.pdf",
-            "https://bidplus.gem.gov.in/docs/safe_redirect",
-            "https://mkp.gem.gov.in/docs/huge_file.pdf",
-            "https://evil.example.com/ssrf.pdf",
-        ],
-        str(dest),
-        max_bytes=1024,
+        ["https://mkp.gem.gov.in/docs/good_spec.pdf"], str(dest)
     )
-
-    saved_names = {s["filename"] for s in saved}
-    assert "good_spec.pdf" in saved_names
-    assert "final_boq.csv" in saved_names
-    assert len(saved) == 2
-    assert any("Blocked untrusted redirect" in w for w in warnings)
-    assert any("exceeded 1024 byte cap" in w for w in warnings)
-    assert any("Blocked non-GeM" in w for w in warnings)
-    assert all(v is not None and str(v).endswith(".pem") for _u, v in fake_session.calls)
+    assert saved == []
+    assert len(warnings) == 1 and "not downloaded automatically" in warnings[0]
+    assert download_gem_annexures([], str(dest)) == ([], [])
 
 
 # ---------------------------------------------------------------------------
@@ -530,8 +482,10 @@ def test_crm_service_move_rbac_uploads_csv_and_excel(isolated_env, monkeypatch):
 
     vendor_list = service.list_tenders(sandeep_user)
     assert len(vendor_list) == 1
+    assert vendor_list[0]["bid_no"] == ""
+    assert vendor_list[0]["ref_code"].startswith("VP-")
     assert vendor_list[0]["emd_amount"] is None
-    assert vendor_list[0]["est_value_inr"] is None
+    assert vendor_list[0]["est_value_inr"] == 7500000.0
     assert vendor_list[0]["internal_notes"] == ""
     assert vendor_list[0]["metadata_json"] == "{}"
 
@@ -750,15 +704,22 @@ def test_bootstrap_company_crud_path_guards_and_remove(isolated_env):
     )
     assert boot_admin["assignments_by_bid"]["GEM/2026/B/1002"][0]["subfolder_slug"] == "sandeep"
 
+    from gemsentry.crm.vendor_pack import make_ref_code
+
     boot_hanmars = service.get_bootstrap(hanmars_user)
-    assert set(boot_hanmars["assignments_by_bid"].keys()) == {"GEM/2026/B/1001", "GEM/2026/B/1002"}
+    assert set(boot_hanmars["assignments_by_bid"].keys()) == {
+        make_ref_code("GEM/2026/B/1001"),
+        make_ref_code("GEM/2026/B/1002"),
+    }
 
     boot_sandeep = service.get_bootstrap(sandeep_user)
     assert [c["id"] for c in boot_sandeep["companies"]] == ["hanmars"]
     assert [s["slug"] for s in boot_sandeep["subfolders"]] == ["sandeep"]
     assert boot_sandeep["companies"][0]["google_sheet_id"] == ""  # hidden in confidential mode
-    assert set(boot_sandeep["assignments_by_bid"].keys()) == {"GEM/2026/B/1002"}
-    assert boot_sandeep["assignments_by_bid"]["GEM/2026/B/1002"][0]["company_id"] == "hanmars"
+    ref_1002 = make_ref_code("GEM/2026/B/1002")
+    assert set(boot_sandeep["assignments_by_bid"].keys()) == {ref_1002}
+    assert boot_sandeep["assignments_by_bid"][ref_1002][0]["company_id"] == "hanmars"
+    assert boot_sandeep["assignments_by_bid"][ref_1002][0]["bid_no"] == ""
 
     # Reject path traversal in disk_folder
     with pytest.raises(ValueError):

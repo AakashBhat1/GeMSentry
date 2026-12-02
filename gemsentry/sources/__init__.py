@@ -7,9 +7,10 @@ portal is a :class:`~gemsentry.sources.base.BaseAdapter` dispatched by
 
 from gemsentry.sources.attribution import annotate_sources, derive_source
 from gemsentry.sources.base import BaseAdapter, UnsupportedAdapter
+from gemsentry.sources.hal import HALAdapter
 from gemsentry.sources.registry import ENGINES, NATIVE_ENGINES, SourceRegistry
 
 __all__ = [
-    "BaseAdapter", "UnsupportedAdapter", "SourceRegistry", "ENGINES", "NATIVE_ENGINES",
+    "BaseAdapter", "UnsupportedAdapter", "HALAdapter", "SourceRegistry", "ENGINES", "NATIVE_ENGINES",
     "annotate_sources", "derive_source",
 ]

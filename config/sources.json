@@ -17,7 +17,7 @@
       "category": "defence",
       "engine": "gepnic",
       "enabled": true,
-      "description": "NIC Defence Public Procurement Portal"
+      "description": "NIC Defence Public Procurement Portal (Armed Forces, DRDO, and Defence Directorates)"
     },
     {
       "id": "bel",
@@ -27,6 +27,60 @@
       "engine": "gepnic",
       "enabled": true,
       "description": "Bharat Electronics Limited Procurement Portal"
+    },
+    {
+      "id": "mdl",
+      "name": "Mazagon Dock Shipbuilders (MDL)",
+      "url": "https://eprocuremdl.nic.in/nicgep/app",
+      "category": "defence_psu",
+      "engine": "gepnic",
+      "enabled": true,
+      "description": "Mazagon Dock Shipbuilders Limited GePNIC e-Procurement Portal"
+    },
+    {
+      "id": "grse",
+      "name": "Garden Reach Shipbuilders & Engineers (GRSE)",
+      "url": "https://eprocuregrse.co.in/nicgep/app",
+      "category": "defence_psu",
+      "engine": "gepnic",
+      "enabled": true,
+      "description": "Garden Reach Shipbuilders & Engineers Limited GePNIC e-Procurement Portal"
+    },
+    {
+      "id": "gsl",
+      "name": "Goa Shipyard Limited (GSL)",
+      "url": "https://eprocuregsl.nic.in/nicgep/app",
+      "category": "defence_psu",
+      "engine": "gepnic",
+      "enabled": true,
+      "description": "Goa Shipyard Limited GePNIC e-Procurement Portal"
+    },
+    {
+      "id": "hsl",
+      "name": "Hindustan Shipyard Limited (HSL)",
+      "url": "https://eprocurehsl.nic.in/nicgep/app",
+      "category": "defence_psu",
+      "engine": "gepnic",
+      "enabled": true,
+      "description": "Hindustan Shipyard Limited GePNIC e-Procurement Portal"
+    },
+    {
+      "id": "midhani",
+      "name": "Mishra Dhatu Nigam Limited (MIDHANI)",
+      "url": "https://eprocuremidhani.nic.in/nicgep/app",
+      "category": "defence_psu",
+      "engine": "gepnic",
+      "enabled": true,
+      "description": "MIDHANI Defence Alloys & Superalloys GePNIC e-Procurement Portal"
+    },
+    {
+      "id": "beml",
+      "name": "BEML Limited e-Procurement",
+      "url": "https://eprocurebeml.nic.in/nicgep/app",
+      "category": "defence_psu",
+      "engine": "gepnic",
+      "enabled": true,
+      "description": "BEML Limited Defence & Aerospace GePNIC e-Procurement Portal"
     },
     {
       "id": "cppp_cg",
@@ -53,7 +107,7 @@
       "category": "central_psu",
       "engine": "gepnic",
       "enabled": true,
-      "description": "Central Public Sector Enterprises e-Tenders Portal"
+      "description": "Central Public Sector Enterprises & Ordnance Factory DPSUs (MIL, Yantra India, AVNL) e-Tenders Portal"
     },
     {
       "id": "ntpc",
@@ -90,9 +144,8 @@
       "url": "https://eproc.hal-india.co.in/HAL/",
       "category": "defence_psu",
       "engine": "hal",
-      "enabled": false,
-      "description": "Hindustan Aeronautics Limited e-Procurement",
-      "blocked_reason": "Tenderwizard single-page app behind an auto-submitting form; no server-rendered listing."
+      "enabled": true,
+      "description": "Hindustan Aeronautics Limited e-Procurement (TenderWizard Free View across divisions)"
     },
     {
       "id": "hal_tenders",
@@ -101,18 +154,17 @@
       "category": "defence_psu",
       "engine": "hal_tenders",
       "enabled": false,
-      "description": "Hindustan Aeronautics Limited Active Tenders",
-      "blocked_reason": "hal-india.co.in/Tenders does not respond (connection times out)."
+      "description": "Hindustan Aeronautics Limited Legacy Corporate Tenders URL",
+      "blocked_reason": "Legacy CMS path (/Tenders/M__63) retired by HAL; active HAL tenders are served via hal_eproc (eproc.hal-india.co.in) and GeM."
     },
     {
       "id": "bdl",
       "name": "Bharat Dynamics Limited (BDL)",
-      "url": "https://bdl-india.in/",
+      "url": "https://bdltenders.abcprocure.com/",
       "category": "defence_psu",
       "engine": "bdl",
-      "enabled": false,
-      "description": "Bharat Dynamics Limited Tenders & Vendor Portal",
-      "blocked_reason": "Tenders are hosted on the third-party abcprocure portal behind a search session; the public page exposes one ticker item."
+      "enabled": true,
+      "description": "Bharat Dynamics Limited e-Procurement & Open Tenders Portal"
     },
     {
       "id": "bhel",
@@ -156,12 +208,11 @@
     {
       "id": "railtel",
       "name": "RailTel e-Nivida Portal",
-      "url": "https://enivida.odisha.gov.in/",
+      "url": "https://railtel.enivida.com/",
       "category": "railways_psu",
       "engine": "railtel",
-      "enabled": false,
-      "description": "RailTel e-Nivida e-Procurement",
-      "blocked_reason": "eNivida listing is an AJAX DataTable requiring a search session. Note: the configured URL is Odisha eNivida, not RailTel."
+      "enabled": true,
+      "description": "RailTel Corporation Live Tenders & e-Nivida e-Procurement"
     },
     {
       "id": "state_mh",

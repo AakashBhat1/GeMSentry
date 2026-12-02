@@ -6,12 +6,15 @@ import paths
 import re
 
 from gemsentry.config_store import load_scoring_config
+from gemsentry.crm.annexures import extract_pdf_annexure_links
 from gemsentry.constants import MAX_PDF_PAGES, TENDERS_DIR, TOTAL_ANALYSIS_FIELDS, TOTAL_SIGNAL_FIELDS, logger
 from gemsentry.defaults import DEFAULT_SCORING_CONFIG
 from gemsentry.pdf_text import extract_text, page_counts
+from gemsentry.parsing.annexure_parser import detect_atc_clauses, read_local_annexure_texts
 from gemsentry.parsing.fields import parse_emd_amount, parse_emd_required, parse_epbg_percentage, parse_epbg_required, parse_prebid_required
-from gemsentry.parsing.relaxation import RELAX_STATE_RANK, apply_atc_relaxation, detect_doc_has_exemption_table, parse_atc_relaxation, parse_relaxation_block, relaxation_granted
+from gemsentry.parsing.relaxation import RELAX_STATE_RANK, apply_atc_relaxation, detect_doc_has_exemption_table, detect_nit_mse_emd_exemption, parse_atc_relaxation, parse_relaxation_block, relaxation_granted
 from gemsentry.parsing.signals import extract_bid_signals
+from gemsentry.parsing.title_signals import extract_title_signals
 from gemsentry.profile import load_company_profile, profile_for_workspace, workspace_paths
 from gemsentry.scoring.dates import _linear_ramp, evaluate_date_window
 from gemsentry.scoring.eligibility import compute_eligibility
@@ -91,6 +94,12 @@ def analyze_rfp_pdf(pdf_path, start_date_str=None, end_date_str=None,
         "fit_breakdown": [],
         "business_line": None,
         "recommendation": None,
+        "annexure_count": 0,
+        "annexure_kinds": [],
+        "has_external_atc": False,
+        "annexures_parsed": [],
+        "atc_flags": [],
+        "atc_clause_details": [],
         "priority_score": None
     }
 
@@ -109,6 +118,25 @@ def analyze_rfp_pdf(pdf_path, start_date_str=None, end_date_str=None,
         analysis["pages_read"] = pages_read
         analysis["pages_truncated"] = pages_read < pages_total
         text_clean = extract_text(pdf_path, max_pages=max_pages)
+        annexure_links = extract_pdf_annexure_links(pdf_path)
+        analysis["annexure_count"] = len(annexure_links)
+        analysis["annexure_kinds"] = sorted({a.get("kind") for a in annexure_links if a.get("kind")})
+        analysis["has_external_atc"] = "atc" in analysis["annexure_kinds"]
+
+        annex_data = read_local_annexure_texts(pdf_path, max_pages=min(max_pages, 25))
+        analysis["annexures_parsed"] = annex_data["files"]
+        annex_text = annex_data["combined_text"]
+        full_clause_text = f"{text_clean}\n{annex_text}" if annex_text else text_clean
+
+        if annex_data["files"]:
+            analysis["reasons"].append(
+                f"Parsed {len(annex_data['files'])} external annexure PDF(s): "
+                f"{', '.join(annex_data['files'])}."
+            )
+        if analysis["has_external_atc"] and "atc" not in annex_data["kinds"]:
+            analysis["reasons"].append(
+                "Buyer ATC document attached as external link; verify external ATC clauses before bidding."
+            )
         if analysis["pages_truncated"]:
             analysis["reasons"].append(
                 f"Analysed {pages_read} of {pages_total} pages; later terms not checked."
@@ -134,6 +162,16 @@ def analyze_rfp_pdf(pdf_path, start_date_str=None, end_date_str=None,
             field_status["emd_required"] = "parsed"
 
         emd_amount = parse_emd_amount(text_clean)
+        if emd_amount is None and card_meta.get("emd_amount") is not None:
+            try:
+                fallback_emd = int(round(float(card_meta["emd_amount"])))
+                if fallback_emd >= 0:
+                    emd_amount = fallback_emd if fallback_emd > 0 else None
+                    if fallback_emd == 0 and emd_req == "unknown":
+                        emd_req = "no"
+                        field_status["emd_required"] = "parsed"
+            except (TypeError, ValueError):
+                pass
         if emd_amount is not None:
             field_status["emd_amount"] = "parsed"
 
@@ -147,6 +185,14 @@ def analyze_rfp_pdf(pdf_path, start_date_str=None, end_date_str=None,
             field_status["emd_amount"] = "na"
 
         analysis["emd_amount"] = emd_amount
+        analysis["emd_verified"] = field_status["emd_required"] == "parsed" or emd_amount is not None
+        analysis["title_signals"] = extract_title_signals(
+            card_meta.get("title"), card_meta.get("work_description")
+        )
+        nit_mse_emd_waiver = detect_nit_mse_emd_exemption(full_clause_text)
+        if nit_mse_emd_waiver:
+            analysis["emd_exemption"] = "yes"
+            analysis["reasons"].append("NIT states MSE / Startup EMD exemption is applicable.")
         free_th = float(emd_cfg.get("free_threshold_inr", 200000))
         max_th = float(emd_cfg.get("max_penalty_threshold_inr", 2000000))
 
@@ -205,10 +251,10 @@ def analyze_rfp_pdf(pdf_path, start_date_str=None, end_date_str=None,
         # the clause is the more specific statement, so it is merged on top.
         st_relax = apply_atc_relaxation(
             parse_relaxation_block(text_clean, "startup"),
-            parse_atc_relaxation(text_clean, "startup"), "Startup")
+            parse_atc_relaxation(full_clause_text, "startup"), "Startup")
         mse_relax = apply_atc_relaxation(
             parse_relaxation_block(text_clean, "mse"),
-            parse_atc_relaxation(text_clean, "mse"), "MSE")
+            parse_atc_relaxation(full_clause_text, "mse"), "MSE")
         atc_notes = [r["atc_note"] for r in (st_relax, mse_relax) if r.get("atc_note")]
         if atc_notes:
             has_exemption_table = True
@@ -405,6 +451,32 @@ def analyze_rfp_pdf(pdf_path, start_date_str=None, end_date_str=None,
 
         # --- BE-08: new bid signals (separate confidence tally) ---
         signals, signal_flags = extract_bid_signals(text_clean, card_meta=card_meta)
+        if annex_text:
+            annex_signals, annex_flags = extract_bid_signals(annex_text, card_meta={})
+            if signals.get("rfp_min_turnover_inr") is None and annex_signals.get("rfp_min_turnover_inr") is not None:
+                signals["rfp_min_turnover_inr"] = annex_signals["rfp_min_turnover_inr"]
+                signals["rfp_min_turnover_state"] = annex_signals["rfp_min_turnover_state"]
+                signals["rfp_min_turnover_evidence"] = annex_signals["rfp_min_turnover_evidence"]
+            if signals.get("rfp_min_experience_years") is None and annex_signals.get("rfp_min_experience_years") is not None:
+                signals["rfp_min_experience_years"] = annex_signals["rfp_min_experience_years"]
+            if signals.get("est_value_inr") is None and annex_signals.get("est_value_inr") is not None:
+                signals["est_value_inr"] = annex_signals["est_value_inr"]
+                signal_flags["est_value_inr"] = True
+            if not signals.get("consignee_state") and annex_signals.get("consignee_state"):
+                signals["consignee_state"] = annex_signals["consignee_state"]
+                signal_flags["consignee_state"] = True
+            for pref_key in ("mii_required", "mse_pref"):
+                if signals.get(pref_key) == "unknown" and annex_signals.get(pref_key) not in (None, "unknown"):
+                    signals[pref_key] = annex_signals[pref_key]
+                    signal_flags[pref_key] = bool(annex_flags.get(pref_key))
+
+        atc_clauses = detect_atc_clauses(full_clause_text)
+        analysis["atc_flags"] = [c["flag"] for c in atc_clauses]
+        analysis["atc_clause_details"] = atc_clauses
+        for clause in atc_clauses:
+            analysis["reasons"].append(
+                f"ATC Clause [{clause['label']}]: \"{clause['evidence']}\""
+            )
         for k in (
             "est_value_inr", "primary_item", "item_category",
             "buyer_org", "buyer_dept", "consignee_state",
@@ -507,6 +579,85 @@ def analyze_rfp_pdf(pdf_path, start_date_str=None, end_date_str=None,
     return analysis
 
 
+def _score_external_detail_terms(tender, analysis, date_info, cfg):
+    """Compute a real 0-100 Terms score for an external tender carrying verified EMD / detail data."""
+    raw = tender.get("raw_data") if isinstance(tender.get("raw_data"), dict) else {}
+    emd_cfg = cfg.get("emd") or DEFAULT_SCORING_CONFIG["emd"]
+    weights = cfg.get("weights") or DEFAULT_SCORING_CONFIG["weights"]
+    unknown_sub = float(cfg.get("unknown_subscore", 0.5))
+    free_th = float(emd_cfg.get("free_threshold_inr", 200000))
+    max_th = float(emd_cfg.get("max_penalty_threshold_inr", 2000000))
+
+    raw_emd = tender.get("emd_amount")
+    emd_ex = str(raw.get("emd_exemption") or "").lower()
+    emd_verified = bool(raw.get("emd_verified")) or (raw_emd is not None and float(raw_emd) > 0) or emd_ex in ("yes", "no")
+    if not emd_verified:
+        return None
+
+    emd_int = int(round(float(raw_emd))) if raw_emd is not None else None
+    analysis["emd_verified"] = True
+    analysis["emd_exemption"] = emd_ex or ("yes" if emd_int == 0 else "unknown")
+
+    if emd_int == 0 or (emd_int is None and emd_ex == "yes"):
+        analysis["emd_amount"] = 0
+        analysis["emd_status"] = "No EMD / Exempt (OK)"
+        emd_sub = 1.0
+        emd_detail = "Portal confirms zero EMD or EMD exemption."
+        analysis["reasons"].append("Portal metadata confirms No EMD / EMD Exemption.")
+    elif emd_int is not None and emd_int > 0:
+        analysis["emd_amount"] = emd_int
+        if emd_ex == "yes":
+            analysis["emd_status"] = f"Required (₹{emd_int:,} · Exemption Allowed)"
+            emd_sub = max(0.85, _linear_ramp(emd_int, free_th, max_th))
+            emd_detail = f"EMD ₹{emd_int:,} with portal EMD exemption allowed."
+            analysis["reasons"].append(f"EMD ₹{emd_int:,} stated; portal allows EMD exemption.")
+        else:
+            analysis["emd_status"] = f"Required ({emd_int:,} INR)"
+            emd_sub = _linear_ramp(emd_int, free_th, max_th)
+            emd_detail = f"Portal EMD ₹{emd_int:,} scored against [{int(free_th):,}, {int(max_th):,}]."
+            analysis["reasons"].append(f"Portal EMD amount: ₹{emd_int:,}.")
+    else:
+        analysis["emd_status"] = "Unknown"
+        emd_sub = unknown_sub
+        emd_detail = f"EMD amount unstated; subscore={unknown_sub}."
+
+    prebid_req = str(raw.get("pre_bid_required") or "").lower()
+    if prebid_req == "no":
+        prebid_sub, prebid_detail = 1.0, "No pre-bid meeting required."
+        analysis["pre_bid_required"] = "No"
+    elif prebid_req == "yes":
+        analysis["pre_bid_required"] = "Yes"
+        analysis["pre_bid_date"] = raw.get("pre_bid_date")
+        prebid_sub = 0.7 if raw.get("pre_bid_date") else 0.5
+        prebid_detail = "Pre-bid meeting scheduled on portal."
+    else:
+        prebid_sub, prebid_detail = unknown_sub, f"Pre-bid unstated; subscore={unknown_sub}."
+
+    criteria = [
+        ("emd", emd_sub, emd_detail),
+        ("startup_exemption", 1.0, "External portal NIT (no GeM exemption table; neutral full credit)."),
+        ("mse_exemption", 1.0, "External portal NIT (no GeM exemption table; neutral full credit)."),
+        ("prebid", prebid_sub, prebid_detail),
+        ("date_window", date_info["subscore"], date_info["detail"]),
+        ("epbg", unknown_sub, f"PBG unstated in portal summary; subscore={unknown_sub}."),
+    ]
+    terms_score, breakdown = build_score_breakdown(criteria, weights)
+    analysis["score"] = terms_score
+    analysis["terms_score"] = terms_score
+    analysis["breakdown"] = breakdown
+    analysis["analysis_status"] = "detail_html"
+
+    if analysis.get("est_value_inr") is None and emd_int and emd_int > 0:
+        mult = float(emd_cfg.get("value_multiplier", 20))
+        est = int(round(emd_int * mult))
+        analysis["est_value_inr"] = est
+        analysis["est_value_estimated"] = True
+        analysis["est_value_source"] = f"emd_x{mult:g}"
+        analysis["reasons"].append(f"Tender value estimated ₹{est:,} from portal EMD ₹{emd_int:,} (×{mult:g}).")
+
+    return terms_score
+
+
 def analyze_from_card(tender, scoring_config=None, company_profile=None):
     """
     Fallback scoring from card metadata when no RFP PDF is available (BE-26).
@@ -519,6 +670,11 @@ def analyze_from_card(tender, scoring_config=None, company_profile=None):
 
     analysis = get_failed_analysis("RFP PDF document is not available for analysis.")
     analysis["analysis_status"] = "card_only"
+    raw_data = tender.get("raw_data") if isinstance(tender.get("raw_data"), dict) else {}
+    analysis["emd_verified"] = False
+    analysis["title_signals"] = extract_title_signals(
+        tender.get("title"), raw_data.get("work_description")
+    )
     analysis["reasons"] = ["Scored from card metadata only (RFP PDF not available)."]
 
     date_info = evaluate_date_window(
@@ -530,11 +686,18 @@ def analyze_from_card(tender, scoring_config=None, company_profile=None):
         analysis["reasons"].append(r)
 
     card_meta = {
+        "source_id": tender.get("source_id"),
+        "is_custom_bid": bool(tender.get("is_custom_bid")),
+        "is_boq": bool(tender.get("is_boq")),
         "title": tender.get("title"),
         "department": tender.get("department"),
         "quantity": tender.get("quantity"),
         "keyword": tender.get("keyword"),
         "est_value_inr": tender.get("est_value_inr"),
+        "emd_amount": tender.get("emd_amount"),
+        "work_description": (tender.get("raw_data") or {}).get("work_description") if isinstance(tender.get("raw_data"), dict) else None,
+        "product_category": (tender.get("raw_data") or {}).get("product_category") if isinstance(tender.get("raw_data"), dict) else None,
+        "location": (tender.get("raw_data") or {}).get("location") if isinstance(tender.get("raw_data"), dict) else None,
         "primary_item": tender.get("primary_item"),
         "item_category": tender.get("item_category"),
     }
@@ -546,11 +709,24 @@ def analyze_from_card(tender, scoring_config=None, company_profile=None):
     ):
         analysis[key] = signals.get(key)
     analysis["signal_parsed"] = sum(1 for parsed in signal_flags.values() if parsed)
+    is_external = bool(tender.get("source_id")) and tender.get("source_id") != "gem"
+    terms_score = _score_external_detail_terms(tender, analysis, date_info, cfg) if is_external else None
+    if analysis.get("est_value_inr") is not None and signals.get("est_value_inr") is None:
+        signals["est_value_inr"] = analysis["est_value_inr"]
+    if is_external:
+        tsig = analysis["title_signals"]
+        summary_bits = [*tsig.get("intent_labels", []), *tsig.get("platform_tags", []), *tsig.get("technical_specs", [])][:5]
+        if summary_bits:
+            analysis["reasons"].append(f"Title signals detected: {', '.join(summary_bits)}.")
 
     eligibility = {
-        "verdict": "unknown",
-        "flags": ["card_only"],
-        "detail": "No RFP PDF; eligibility unknown (scored from card metadata).",
+        "verdict": "eligible" if terms_score is not None else "unknown",
+        "flags": ["portal_detail_verified"] if terms_score is not None else ["card_only"],
+        "detail": (
+            "Scored from verified portal EMD & summary metadata."
+            if terms_score is not None
+            else "No RFP PDF; eligibility unknown (scored from card metadata)."
+        ),
     }
     analysis["eligibility"] = eligibility
 
@@ -562,13 +738,15 @@ def analyze_from_card(tender, scoring_config=None, company_profile=None):
     analysis["business_line"] = business_line
 
     analysis["recommendation"] = compute_recommendation(
-        fit_score, None, eligibility, analysis["auto_reject"], cfg,
+        fit_score, terms_score, eligibility, analysis["auto_reject"], cfg,
         relevance_matched=business_line is not None,
     )
     analysis["priority_score"] = compute_priority_score(
-        fit_score, None, eligibility, analysis["auto_reject"], cfg
+        fit_score, terms_score, eligibility, analysis["auto_reject"], cfg
     )
 
+    if analysis.get("score") is not None:
+        apply_high_emd_hold(analysis, cfg)
     if analysis["auto_reject"]:
         finalize_auto_reject(analysis, date_info)
 
@@ -621,11 +799,18 @@ def rederive_analysis(tender, analysis, cfg, profile):
             signals[key] = tender.get(key)
     eligibility = analysis.get("eligibility") or {"verdict": "unknown"}
     card_meta = {
+        "source_id": tender.get("source_id"),
+        "is_custom_bid": bool(tender.get("is_custom_bid")),
+        "is_boq": bool(tender.get("is_boq")),
         "title": tender.get("title"),
         "department": tender.get("department"),
         "quantity": tender.get("quantity"),
         "keyword": tender.get("keyword"),
         "est_value_inr": tender.get("est_value_inr"),
+        "emd_amount": tender.get("emd_amount"),
+        "work_description": (tender.get("raw_data") or {}).get("work_description") if isinstance(tender.get("raw_data"), dict) else None,
+        "product_category": (tender.get("raw_data") or {}).get("product_category") if isinstance(tender.get("raw_data"), dict) else None,
+        "location": (tender.get("raw_data") or {}).get("location") if isinstance(tender.get("raw_data"), dict) else None,
         "primary_item": tender.get("primary_item"),
         "item_category": tender.get("item_category"),
     }
@@ -683,8 +868,15 @@ def rescore_tender(tender, scoring_cfg, profile, reparse=False):
                 "quantity": tender.get("quantity"),
                 "keyword": tender.get("keyword"),
                 "est_value_inr": tender.get("est_value_inr"),
+        "emd_amount": tender.get("emd_amount"),
+        "work_description": (tender.get("raw_data") or {}).get("work_description") if isinstance(tender.get("raw_data"), dict) else None,
+        "product_category": (tender.get("raw_data") or {}).get("product_category") if isinstance(tender.get("raw_data"), dict) else None,
+        "location": (tender.get("raw_data") or {}).get("location") if isinstance(tender.get("raw_data"), dict) else None,
                 "primary_item": tender.get("primary_item"),
                 "item_category": tender.get("item_category"),
+                "source_id": tender.get("source_id"),
+                "is_custom_bid": bool(tender.get("is_custom_bid")),
+                "is_boq": bool(tender.get("is_boq")),
             },
         )
         if analysis is not None and analysis.get("analysis_status") == "ok":
@@ -695,7 +887,7 @@ def rescore_tender(tender, scoring_cfg, profile, reparse=False):
 
     if analysis is None:
         existing = tender.get("analysis")
-        if existing and existing.get("analysis_status") in ("ok", "card_only"):
+        if existing and existing.get("analysis_status") in ("ok", "card_only", "detail_html"):
             if existing.get("analysis_status") == "ok":
                 analysis = rederive_analysis(tender, existing, scoring_cfg, profile)
             else:

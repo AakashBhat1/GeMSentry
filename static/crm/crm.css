@@ -1480,3 +1480,457 @@ body.crm-page-open {
         padding: 0.45rem 0.3rem;
     }
 }
+
+
+/* ==========================================================================
+   Dedicated External & Defence Portal Shortlist View (Name-First Layout)
+   ========================================================================== */
+.crm-shortlist-shell {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 1.25rem 2rem 2.5rem;
+}
+
+.crm-shortlist-header {
+    background: var(--card-bg);
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    padding: 1.15rem 1.35rem;
+    margin-bottom: 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+}
+
+.crm-shortlist-titleblock h2 {
+    margin: 0 0 0.25rem;
+    font-size: 1.18rem;
+    font-weight: 700;
+    color: var(--text-primary);
+}
+
+.crm-shortlist-titleblock p {
+    margin: 0;
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+}
+
+.crm-shortlist-toolbar {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+}
+
+.crm-shortlist-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+}
+
+.crm-shortlist-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.38rem 0.75rem;
+    border-radius: 999px;
+    border: 1px solid var(--border-color);
+    background: var(--surface-sunken);
+    color: var(--text-secondary);
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.crm-shortlist-chip.active {
+    background: var(--primary-accent-soft);
+    border-color: var(--accent-border);
+    color: var(--primary-accent);
+}
+
+.crm-chip-count {
+    font-size: 0.7rem;
+    padding: 0.05rem 0.4rem;
+    border-radius: 999px;
+    background: var(--card-bg);
+    border: 1px solid var(--border-color);
+}
+
+.crm-shortlist-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.85rem;
+}
+
+.crm-shortlist-search {
+    flex: 1 1 320px;
+    padding: 0.48rem 0.85rem;
+    border-radius: 8px;
+    border: 1px solid var(--border-color);
+    background: var(--surface-sunken);
+    color: var(--text-primary);
+    font-size: 0.83rem;
+}
+
+.crm-shortlist-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    cursor: pointer;
+}
+
+.crm-shortlist-summary {
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+    margin-left: auto;
+}
+
+.crm-shortlist-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+}
+
+.crm-shortlist-card {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 1rem;
+    padding: 0.95rem 1.2rem;
+    background: var(--card-bg);
+    border: 1px solid var(--border-color);
+    border-left: 4px solid var(--primary-accent);
+    border-radius: 10px;
+    cursor: pointer;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.crm-shortlist-card.is-shortlisted {
+    border-left-color: var(--success-color);
+}
+
+.crm-shortlist-card:hover {
+    border-color: var(--accent-border);
+    box-shadow: var(--shadow-sm);
+}
+
+.crm-shortlist-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.48rem;
+}
+
+.crm-shortlist-nameline {
+    font-size: 0.98rem;
+    font-weight: 700;
+    line-height: 1.42;
+    color: var(--text-primary);
+    word-break: break-word;
+}
+
+.crm-shortlist-badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+}
+
+.crm-pill-portal {
+    background: rgba(59, 130, 246, 0.14);
+    color: #60a5fa;
+    border: 1px solid rgba(59, 130, 246, 0.32);
+    font-weight: 700;
+}
+
+.crm-pill-intent {
+    background: rgba(168, 85, 247, 0.14);
+    color: #c084fc;
+    border: 1px solid rgba(168, 85, 247, 0.35);
+    font-weight: 700;
+}
+
+.crm-pill-spec {
+    background: rgba(20, 184, 166, 0.13);
+    color: #2dd4bf;
+    border: 1px solid rgba(20, 184, 166, 0.3);
+}
+
+.crm-shortlist-subline {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+}
+
+.crm-shortlist-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+    flex-shrink: 0;
+}
+
+.crm-shortlist-btn {
+    padding: 0.36rem 0.68rem !important;
+    font-size: 0.76rem !important;
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+.crm-shortlist-reject {
+    color: var(--failed-color) !important;
+}
+
+.crm-shortlist-empty {
+    text-align: center;
+    padding: 3rem 1.5rem;
+    background: var(--card-bg);
+    border: 1px dashed var(--border-color);
+    border-radius: 12px;
+    color: var(--text-secondary);
+}
+
+/* ==========================================================================
+   Two-Window Confidential Vendor Portal & Vendor Technical Pack Styles
+   ========================================================================== */
+.crm-vp-single-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 1rem;
+}
+
+.crm-vp-split-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1.1rem;
+    align-items: start;
+}
+
+@media (max-width: 1120px) {
+    .crm-vp-split-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+.crm-vp-window-col {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    min-width: 0;
+}
+
+.crm-vp-window-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.6rem 0.95rem;
+    border-radius: 10px;
+    background: var(--surface-sunken);
+    border: 1px solid var(--border-color);
+    font-size: 0.84rem;
+    color: var(--text-primary);
+}
+
+.crm-vp-card-brief {
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    line-height: 1.42;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+}
+
+.crm-vp-brief-text {
+    font-size: 0.82rem;
+    line-height: 1.48;
+    color: var(--text-primary);
+    margin: 0;
+}
+
+.crm-vp-list {
+    margin: 0;
+    padding-left: 1.1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    font-size: 0.79rem;
+    line-height: 1.42;
+    color: var(--text-primary);
+}
+
+.crm-vp-qty {
+    color: var(--primary-accent);
+    font-weight: 700;
+}
+
+.crm-vp-kv-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.38rem;
+}
+
+.crm-vp-kv-row {
+    display: grid;
+    grid-template-columns: minmax(110px, 38%) 1fr;
+    gap: 0.5rem;
+    font-size: 0.78rem;
+    padding: 0.32rem 0.45rem;
+    border-radius: 6px;
+    background: var(--surface-sunken);
+}
+
+.crm-vp-kv-key {
+    font-weight: 700;
+    color: var(--text-secondary);
+}
+
+.crm-vp-kv-val {
+    color: var(--text-primary);
+    word-break: break-word;
+}
+
+.crm-vp-sheet-wrap {
+    flex: 1;
+    overflow-y: auto;
+    padding: 1.15rem;
+    background: var(--surface-sunken);
+}
+
+.crm-vp-sheet {
+    max-width: 920px;
+    margin: 0 auto;
+    background: var(--card-bg);
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    padding: 1.35rem 1.5rem;
+    box-shadow: var(--shadow-sm);
+    display: flex;
+    flex-direction: column;
+    gap: 1.1rem;
+}
+
+.crm-vp-sheet-head {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    padding-bottom: 0.9rem;
+    border-bottom: 1px solid var(--border-color);
+}
+
+.crm-vp-sheet-title {
+    margin: 0;
+    font-size: 1.12rem;
+    font-weight: 700;
+    line-height: 1.38;
+    color: var(--text-primary);
+}
+
+.crm-vp-sheet-meta {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 0.6rem 1rem;
+    margin-top: 0.25rem;
+}
+
+.crm-vp-meta-lbl {
+    display: block;
+    font-size: 0.68rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    letter-spacing: 0.04em;
+}
+
+.crm-vp-sheet-sec {
+    display: flex;
+    flex-direction: column;
+    gap: 0.48rem;
+}
+
+.crm-vp-sheet-sec h4 {
+    margin: 0;
+    font-size: 0.84rem;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--primary-accent);
+}
+
+.crm-vp-sheet-sec p {
+    margin: 0;
+    font-size: 0.84rem;
+    line-height: 1.5;
+    color: var(--text-primary);
+}
+
+.crm-vp-doc-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+}
+
+.crm-vp-doc-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.55rem 0.75rem;
+    border-radius: 8px;
+    background: var(--surface-sunken);
+    border: 1px solid var(--border-color);
+    flex-wrap: wrap;
+}
+
+.crm-vp-admin-card {
+    border-color: var(--accent-border);
+}
+
+.crm-vp-dell-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    padding: 0.5rem 0.65rem;
+    border-radius: 8px;
+    background: var(--surface-sunken);
+    border: 1px solid var(--border-color);
+}
+
+.crm-vp-admin-files {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+}
+
+.crm-vp-admin-file {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    padding: 0.38rem 0.5rem;
+    border-radius: 7px;
+    background: var(--surface-sunken);
+    border: 1px solid var(--border-color);
+}
+
+.crm-vp-preview-details summary {
+    cursor: pointer;
+    font-size: 0.76rem;
+    font-weight: 700;
+    color: var(--primary-accent);
+    user-select: none;
+}
+
+.crm-vp-preview-body {
+    margin-top: 0.45rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.32rem;
+    font-size: 0.78rem;
+}

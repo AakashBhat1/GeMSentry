@@ -50,6 +50,7 @@ TENDER MASTER SHEET*.xlsx
 history.json
 data/history.json
 data/finalized_tenders.json
+data/last_scrape_status.json
 data/source/*
 !data/source/.gitkeep
 scratch/
@@ -93,3 +94,7 @@ data/*.sqlite-shm
 data/tech_specs/**
 tools/cloudflared.exe
 .cloudflared/
+.playwright-mcp/
+data/agy_vendor_pacer.json
+data/agy_vendor_pacer.json.lock
+config/*.bak.*

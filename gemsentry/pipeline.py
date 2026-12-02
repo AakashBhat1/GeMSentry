@@ -1,36 +1,29 @@
-"""End-to-end scrape, single-bid and external-ingest pipelines."""
+"""Workspace refresh, PDF analysis and external-portal ingest pipelines."""
 
 import datetime
 import logging_setup
 import nlp_classifier
 import os
 import paths
-import random
-import threading
-import time
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed, wait
-from playwright.sync_api import sync_playwright
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from gemsentry.analysis import analyze_from_card, analyze_rfp_pdf, rederive_analysis
-from gemsentry.config_store import load_keywords, load_scoring_config
+from gemsentry.config_store import load_scoring_config
 from gemsentry.constants import logger
-from gemsentry.dateparse import check_date_policy
 from gemsentry.defaults import DEFAULT_SCORING_CONFIG
 from gemsentry.profile import get_active_workspace, load_company_profile, workspace_paths
-from gemsentry.scoring.dates import evaluate_date_window, resolve_min_days_left
+from gemsentry.scoring.dates import evaluate_date_window
 from gemsentry.scoring.verdict import apply_verdict, finalize_auto_reject
-from gemsentry.search import build_search_plan
-from gemsentry.sources.attribution import build_host_index, derive_source, normalize_host
+from gemsentry.sources.attribution import build_host_index, derive_source
 from gemsentry.sources.gem.client import (
-    DEFAULT_DOWNLOAD_TIMEOUT, SessionBlocked, download_pdf_http, search_deadline,
-    download_rfp_pdf, fetch_keyword_bids_api, is_pdf_file, looks_like_pdf_url,
-    parse_cards,
+    DEFAULT_DOWNLOAD_TIMEOUT, is_pdf_file, looks_like_pdf_url,
 )
+from gemsentry.sources.gem.policy import GEM_MANUAL_IMPORT_NOTICE, GEM_MODE
+from gemsentry.sources.http import download_external_pdf
 from gemsentry.sources.registry import SourceRegistry
 from gemsentry.storage import (
-    auto_export_summary, build_pdf_index, find_existing_pdf_file,
-    load_existing_metadata, save_metadata,
+    auto_export_summary, build_pdf_index, load_existing_metadata, save_metadata,
 )
 from gemsentry.textutils import get_date_folder_name, sanitize_filename, today_iso
 
@@ -42,8 +35,15 @@ def _card_meta(tender):
         "quantity": tender.get("quantity"),
         "keyword": tender.get("keyword"),
         "est_value_inr": tender.get("est_value_inr"),
+        "emd_amount": tender.get("emd_amount"),
+        "work_description": (tender.get("raw_data") or {}).get("work_description") if isinstance(tender.get("raw_data"), dict) else None,
+        "product_category": (tender.get("raw_data") or {}).get("product_category") if isinstance(tender.get("raw_data"), dict) else None,
+        "location": (tender.get("raw_data") or {}).get("location") if isinstance(tender.get("raw_data"), dict) else None,
         "primary_item": tender.get("primary_item"),
         "item_category": tender.get("item_category"),
+        "source_id": tender.get("source_id"),
+        "is_custom_bid": bool(tender.get("is_custom_bid")),
+        "is_boq": bool(tender.get("is_boq")),
     }
 
 
@@ -282,7 +282,7 @@ def plan_downloads(tenders, scoring_cfg, company_profile, downloads_dir,
 
     skipped_external = sum(external_portals.values())
     logger.info(
-        f"Download plan: {len(to_download)} to fetch, {len(to_analyze)} "
+        f"PDF plan: {len(to_download)} GeM bid(s) without a PDF on disk, {len(to_analyze)} "
         f"reusable from disk, {skipped_date} skipped (date), "
         f"{skipped_fit} skipped (zero relevance), "
         f"{skipped_external} skipped (non-GeM portal), "
@@ -317,458 +317,124 @@ def refresh_listing_metadata(existing, discovered):
         existing["analysis"] = None
 
 
-def scrape(
-    selected_keywords=None,
-    max_pages=None,
-    sort_order="Bid-Start-Date-Latest",
-    log_callback=None,
-    target_count=None,
-    min_days_left=None,
-    max_days_left=None,
-    warnings: list | None = None,
-):
+def _score_without_pdf(tender, scoring_cfg, company_profile):
+    """Score a GeM bid whose PDF is not on disk from its stored listing data."""
+    analysis = analyze_from_card(tender, scoring_cfg, company_profile)
+    analysis.setdefault("reasons", []).append(
+        "PDF not on disk: GeM documents are not downloaded automatically. "
+        "Import the bid PDF to analyse it in full."
+    )
+    tender["downloaded"] = False
+    apply_verdict(tender, analysis)
+
+
+def scrape(log_callback=None, telemetry: dict | None = None):
+    """Refresh the active workspace's stored tenders. GeM itself is not queried.
+
+    GeM blocks automated access (see ``gemsentry.sources.gem.policy``), so new
+    GeM bids arrive through ``gemsentry.gem_import``. This step re-derives the
+    date-dependent verdicts, analyses any bid PDF already on disk that has
+    none yet, and card-scores GeM bids whose PDF was never imported. The
+    other portals are queried by the caller after this step.
+
+    Returns ``(stored_tenders, new_count)``; ``new_count`` is always 0 here.
+    """
     logging_setup.setup_logging()
     cb_handler = logging_setup.attach_callback(log_callback) if log_callback else None
     logging_setup.start_scrape_session()
     try:
-        logger.info("Initializing directories...")
         paths.ensure_dirs()
-        # Resolve the active preset's isolated workspace (e.g. 'personel').
-        active_profile = load_company_profile()
+        company_profile = load_company_profile()
         scoring_cfg = load_scoring_config()
-        min_days_left = resolve_min_days_left(min_days_left, scoring_cfg)
-        workspace = get_active_workspace(active_profile)
+        workspace = get_active_workspace(company_profile)
         tenders_dir, downloads_dir = workspace_paths(workspace)
         os.makedirs(downloads_dir, exist_ok=True)
         if workspace:
             logger.info(f"Active preset workspace: '{workspace}' → {paths.repo_relative(tenders_dir)}")
 
-        # 1. Load dynamic keywords
-        if selected_keywords:
-            KEYWORDS = selected_keywords
-            logger.info(f"Scraping {len(KEYWORDS)} selected keyword(s) for search.")
-        else:
-            KEYWORDS = load_keywords()
+        logger.info("%s", GEM_MANUAL_IMPORT_NOTICE)
+        if telemetry is not None:
+            telemetry.update({"gem_mode": GEM_MODE})
 
-        # Aliases such as drone/UAV/quadcopter share one complete query plan.
-        plans = {}
-        for keyword in KEYWORDS:
-            plan = build_search_plan(keyword, profile=active_profile)
-            plans.setdefault(plan.concept_id or plan.canonical_keyword.casefold(), plan.canonical_keyword)
-        KEYWORDS = list(plans.values())
-        logger.info("Searching %d distinct concepts; page limit: %s.", len(KEYWORDS), max_pages or "auto")
-
-        # 2. Load existing metadata records (scoped to this workspace)
-        all_tenders = load_existing_metadata(tenders_dir)
-
-        new_tenders_count = 0
-
-        with sync_playwright() as p:
-            logger.info("Launching browser with stealth settings...")
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                ]
-            )
-            context = browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                viewport={"width": 1366, "height": 768},
-                locale="en-IN",
-                timezone_id="Asia/Kolkata",
-                accept_downloads=True
-            )
-            context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-
-            page = context.new_page()
-            page.goto("https://bidplus.gem.gov.in/all-bids", wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(2000)
-
-            # Harvest cookies & CSRF token for ultra-fast thread-safe urllib worker pool
-            cookies = context.cookies()
-            cookie_header = "; ".join([f"{c['name']}={c['value']}" for c in cookies])
-            csrf_token = next((c['value'] for c in cookies if c['name'] == 'csrf_gem_cookie'), None)
-
-            if target_count and (min_days_left is not None or max_days_left is not None):
-                logger.info(f"Target Goal Mode Active: Finding at least {target_count} tenders per keyword ending in [{min_days_left} to {max_days_left}] days...")
-            else:
-                logger.info("Starting high-performance concurrent keyword ingestion...")
-
-            stop_event = threading.Event()
-            search_cfg = scoring_cfg.get("search") or DEFAULT_SCORING_CONFIG["search"]
-            max_workers = max(1, min(20, int(search_cfg.get("max_workers", 5))))
-
-            def process_keyword(kw):
-                tenders = fetch_keyword_bids_api(
-                    kw,
-                    cookie_header,
-                    csrf_token,
-                    max_pages=max_pages,
-                    sort_order=sort_order,
-                    target_count=target_count,
-                    min_days_left=min_days_left,
-                    max_days_left=max_days_left,
-                    stop_event=stop_event,
-                )
-                return kw, tenders
-
-            keyword_deadline = search_deadline(max_pages)
-            pool = ThreadPoolExecutor(max_workers=max_workers)
-            try:
-                future_to_kw = {pool.submit(process_keyword, kw): kw for kw in KEYWORDS}
-                pending = set(future_to_kw)
-                # One shared ceiling for the pool: a single hung keyword (IOT
-                # ENERGY METER on a stalled GeM page) must not block the run.
-                pool_timeout = keyword_deadline * max(1, (len(KEYWORDS) + max_workers - 1) // max_workers)
-                done, pending = wait(pending, timeout=pool_timeout)
-                for future in pending:
-                    kw = future_to_kw[future]
-                    logger.error(
-                        "Keyword '%s' exceeded the %ss pool deadline; abandoning.",
-                        kw, pool_timeout,
-                    )
-                    future.cancel()
-                for future in done:
-                    kw = future_to_kw[future]
-                    try:
-                        kw, tenders = future.result()
-                        logger.info(f"Keyword '{kw}': Discovered {len(tenders)} tenders")
-                        for t in tenders:
-                            date_ok, reasons = check_date_policy(t.get("start_date"), t.get("end_date"))
-                            if not date_ok:
-                                logger.warning(f"  [Date Policy Alert] {t['bid_no']}: {', '.join(reasons)}")
-
-                            if t["bid_no"] not in all_tenders:
-                                all_tenders[t["bid_no"]] = t
-                                new_tenders_count += 1
-                                logger.info(f"  [New Tender Discovered] {t['bid_no']}")
-                            else:
-                                existing = all_tenders[t["bid_no"]]
-                                refresh_listing_metadata(existing, t)
-                                if kw not in existing["keyword"]:
-                                    existing["keyword"] += f", {kw}"
-                    except SessionBlocked:
-                        stop_event.set()
-                        for pending_future in pending:
-                            pending_future.cancel()
-                    except Exception as e:
-                        logger.error(f"Error processing keyword '{kw}': {e}")
-            finally:
-                pool.shutdown(wait=False, cancel_futures=True)
-
-            if stop_event.is_set():
-                message = "GeM session blocked, results incomplete"
-                logger.error(message)
-                if warnings is not None:
-                    warnings.append(message)
-
-            if new_tenders_count == 0:
-                logger.warning(f"\nFor today ({get_date_folder_name()}), no new tenders could be found.")
-
-            # Download RFP documents
-            logger.info(f"\n--- Checking RFP Downloads for {len(all_tenders)} total tenders ---")
-            tenders_list = list(all_tenders.values())
-            # Reuse the same config/profile snapshot used by discovery so the
-            # remaining-time gate and analysis cannot disagree during a run.
-            company_profile = load_company_profile()
-
-            # --- BE-27 fast pipeline: plan → parallel fetch → analyze ---
-            dl_policy = scoring_cfg.get("download_policy") or DEFAULT_SCORING_CONFIG["download_policy"]
-            skip_zero_rel = bool(dl_policy.get("skip_zero_relevance_download", True))
-            dl_workers = max(1, min(10, int(dl_policy.get("download_workers", 4) or 4)))
-            dl_timeout = max(5, min(60, int(
-                dl_policy.get("download_timeout") or DEFAULT_DOWNLOAD_TIMEOUT
-            )))
-            max_fallbacks = max(0, min(500, int(
-                dl_policy.get("max_browser_fallbacks",
-                              DEFAULT_SCORING_CONFIG["download_policy"]["max_browser_fallbacks"])
-                or 0
-            )))
-
-            to_download, to_analyze = plan_downloads(
-                tenders_list, scoring_cfg, company_profile, downloads_dir,
-                skip_zero_relevance=skip_zero_rel,
+        tenders_list = list(load_existing_metadata(tenders_dir).values())
+        logger.info(f"--- Refreshing {len(tenders_list)} stored tender(s) ---")
+        dl_policy = scoring_cfg.get("download_policy") or DEFAULT_SCORING_CONFIG["download_policy"]
+        without_pdf, to_analyze = plan_downloads(
+            tenders_list, scoring_cfg, company_profile, downloads_dir,
+            skip_zero_relevance=bool(dl_policy.get("skip_zero_relevance_download", True)),
+        )
+        for tender, _save_path, _date_info in without_pdf:
+            _score_without_pdf(tender, scoring_cfg, company_profile)
+        if without_pdf:
+            logger.info(
+                "%d GeM bid(s) have no PDF on disk and were scored from listing data; "
+                "import their PDFs for a full analysis.", len(without_pdf),
             )
 
-            # Parallel raw-HTTP downloads with per-request jitter. Only the
-            # network fetch runs in workers; tender dicts are mutated on the
-            # main thread as results complete.
-            dl_timeout = max(5, min(60, int(
-                dl_policy.get("download_timeout") or DEFAULT_DOWNLOAD_TIMEOUT
-            )))
-            failed_http = []
-            if to_download:
-                def fetch_job(job):
-                    job_tender = job[0]
-                    time.sleep(random.uniform(0.3, 0.9))
-                    return job, download_pdf_http(
-                        job_tender.get("pdf_url"), job[1], cookie_header,
-                        timeout=dl_timeout,
-                    )
-
-                total = len(to_download)
-                ok_count = 0
-                with ThreadPoolExecutor(max_workers=dl_workers) as pool:
-                    futures = [pool.submit(fetch_job, j) for j in to_download]
-                    for done, future in enumerate(as_completed(futures), 1):
-                        job, ok = future.result()
-                        tender, save_path, date_info = job
-                        if ok:
-                            ok_count += 1
-                            tender["downloaded"] = True
-                            tender["local_pdf_path"] = paths.repo_relative(save_path)
-                            to_analyze.append((tender, save_path, date_info))
-                            logger.debug("Downloaded (http): %s", tender["bid_no"])
-                        else:
-                            failed_http.append(job)
-                        # A heartbeat that counts failures too: a stage whose
-                        # every request fails used to print nothing at all for
-                        # minutes and read as a hang.
-                        if done % 10 == 0 or done == total:
-                            logger.info(
-                                "Downloads: %d/%d (%d ok, %d failed)",
-                                done, total, ok_count, len(failed_http),
-                            )
-
-            if failed_http:
-                # Which host is refusing us is the first thing worth knowing;
-                # the per-URL errors stay at debug level in the log file.
-                by_host = Counter(
-                    normalize_host(job[0].get("pdf_url")) or "?" for job in failed_http
-                )
-                logger.warning(
-                    "HTTP fetch failed for %d document(s): %s",
-                    len(failed_http),
-                    ", ".join(f"{host} ({count})" for host, count in by_host.most_common()),
-                )
-
-            # Browser fallback for HTTP failures (Playwright sync API is
-            # single-threaded, so this stays sequential). Capped: at ~15s per
-            # attempt an outage on the far end would otherwise stall the run
-            # for as long as the failure list is.
-            if len(failed_http) > max_fallbacks:
-                logger.warning(
-                    "%d HTTP fetch failure(s) exceed the browser-fallback cap of %d; "
-                    "the remaining %d are card-scored this run.",
-                    len(failed_http), max_fallbacks, len(failed_http) - max_fallbacks,
-                )
-            for index, (tender, save_path, date_info) in enumerate(failed_http):
-                if index >= max_fallbacks:
-                    tender["downloaded"] = False
-                    apply_verdict(
-                        tender, analyze_from_card(tender, scoring_cfg, company_profile)
-                    )
-                    continue
-                logger.info(f"HTTP fetch failed; browser fallback for Bid {tender['bid_no']}...")
-                os.makedirs(os.path.dirname(save_path), exist_ok=True)
-                if download_rfp_pdf(context, tender.get("pdf_url"), save_path):
-                    tender["downloaded"] = True
-                    tender["local_pdf_path"] = paths.repo_relative(save_path)
-                    to_analyze.append((tender, save_path, date_info))
-                else:
-                    tender["downloaded"] = False
-                    apply_verdict(
-                        tender, analyze_from_card(tender, scoring_cfg, company_profile)
-                    )
-                time.sleep(random.uniform(1.0, 2.0))
-
-            # Analyze every available PDF. Extraction is CPU-bound pure Python,
-            # so this fans out over processes; tender dicts are still mutated
-            # on the main thread as results arrive.
-            analyze_downloaded_pdfs(
-                to_analyze, scoring_cfg, company_profile,
-                workers=int(dl_policy.get("analysis_workers", 0) or 0),
-            )
-
-            browser.close()
+        analyze_downloaded_pdfs(
+            to_analyze, scoring_cfg, company_profile,
+            workers=int(dl_policy.get("analysis_workers", 0) or 0),
+        )
 
         # save_metadata folds back any status the user pinned while this run
         # was working, and raises if the commit fails -- so returning its list
         # (rather than our own snapshot) is what actually landed on disk.
         stored = save_metadata(tenders_list, tenders_dir)
         auto_export_summary(tenders_dir, downloads_dir)
-        return stored, new_tenders_count
+        try:
+            from gemsentry.crm.vendor_pack import vendor_pack_worker
+            vendor_pack_worker.enqueue_scraped_drone_tenders(stored)
+        except Exception as vp_exc:
+            logger.debug("Vendor pack background queue skipped: %s", vp_exc)
+        return stored, 0
     finally:
         logging_setup.end_scrape_session()
         logging_setup.detach_handler(cb_handler)
 
 
-def scrape_single_bid(bid_id, log_callback=None):
-    logging_setup.setup_logging()
-    cb_handler = logging_setup.attach_callback(log_callback) if log_callback else None
-    logging_setup.start_scrape_session()
-    try:
-        logger.info("Initializing directories for manual ID acquisition...")
-        paths.ensure_dirs()
-        # Route manual acquisitions into the active preset's workspace too.
-        active_profile = load_company_profile()
-        workspace = get_active_workspace(active_profile)
-        tenders_dir, downloads_dir = workspace_paths(workspace)
-        os.makedirs(downloads_dir, exist_ok=True)
-        if workspace:
-            logger.info(f"Active preset workspace: '{workspace}' → {paths.repo_relative(tenders_dir)}")
+def _try_download_and_analyze_external_pdf(
+    record, date_info, downloads_dir, host_index, tls_by_source, scoring_cfg, company_profile
+):
+    """Fetch and parse a public PDF for an external tender when un-gated and relevant."""
+    pdf_url = record.get("pdf_url") or ""
+    if not looks_like_pdf_url(pdf_url):
+        return None
+    source_id = record.get("source_id") or ""
+    verify_tls = tls_by_source.get(source_id, True)
+    dl_policy = scoring_cfg.get("download_policy") or DEFAULT_SCORING_CONFIG["download_policy"]
+    dl_timeout = max(5, min(45, int(dl_policy.get("download_timeout") or DEFAULT_DOWNLOAD_TIMEOUT)))
 
-        bid_id_clean = bid_id.strip()
-        logger.info(f"Targeting Bid ID / Number: '{bid_id_clean}'")
+    sanitized_bid = sanitize_filename(record["bid_no"])
+    domain_folder = record.get("domain") or "uncategorized_general"
+    target_dir = os.path.join(downloads_dir, domain_folder, get_date_folder_name(), sanitized_bid)
+    save_path = os.path.join(target_dir, f"{sanitized_bid}.pdf")
 
-        all_tenders = load_existing_metadata(tenders_dir)
+    if not download_external_pdf(
+        pdf_url,
+        save_path,
+        host_index,
+        verify_tls=verify_tls,
+        timeout=dl_timeout,
+        allowed_root=downloads_dir,
+    ):
+        return None
 
-        target_tender = None
+    record["downloaded"] = True
+    record["local_pdf_path"] = paths.repo_relative(save_path)
+    pdf_analysis = analyze_rfp_pdf(
+        save_path,
+        start_date_str=record.get("start_date"),
+        end_date_str=record.get("end_date"),
+        scoring_config=scoring_cfg,
+        company_profile=company_profile,
+        card_meta=_card_meta(record),
+    )
+    if pdf_analysis and pdf_analysis.get("analysis_status") == "ok":
+        if pdf_analysis.get("auto_reject") or date_info.get("auto_reject"):
+            finalize_auto_reject(pdf_analysis, date_info)
+        return pdf_analysis
+    return None
 
-        with sync_playwright() as p:
-            logger.info("Launching browser with stealth settings...")
-            browser = p.chromium.launch(
-                headless=True,
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                ]
-            )
-            context = browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                viewport={"width": 1366, "height": 768},
-                locale="en-IN",
-                timezone_id="Asia/Kolkata",
-                accept_downloads=True
-            )
-            context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-
-            page = context.new_page()
-
-            logger.info("Navigating to base search page...")
-            page.goto("https://bidplus.gem.gov.in/all-bids", wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(2000)
-
-            # Fill the search input and click search button
-            logger.info(f"Typing search query '{bid_id_clean}' in search box...")
-            page.fill("#searchBid", bid_id_clean)
-            page.wait_for_timeout(500)
-
-            logger.info("Clicking search button...")
-            page.click("#searchBidRA")
-            page.wait_for_timeout(3000) # Wait for AJAX refresh
-
-            # Wait for card
-            try:
-                page.wait_for_selector("div.card, #bidCard", timeout=12000)
-                tenders = parse_cards(page.content(), "MANUAL_REQUEST")
-
-                # Try to find matching card (partial or exact)
-                for t in tenders:
-                    if bid_id_clean.lower() in t["bid_no"].lower() or t["bid_no"].lower() in bid_id_clean.lower():
-                        target_tender = t
-                        break
-
-                # Do not default to a random card if no match is found
-                pass
-
-            except Exception as e:
-                logger.error(f"Failed to find or parse bid cards for ID '{bid_id_clean}': {e}")
-
-            if not target_tender:
-                logger.warning(f"No tender found on GeM matching ID: '{bid_id_clean}'")
-                browser.close()
-                return None
-
-            bid_no = target_tender["bid_no"]
-            pdf_url = target_tender["pdf_url"]
-            logger.info(f"Tender found: {bid_no} - {target_tender['title']}")
-
-            # Since this is a manual request, we BYPASS the Date Policy Gate check
-            logger.info("Manual acquisition request: Bypassing Date Policy Gate check.")
-
-            sanitized_bid = sanitize_filename(bid_no)
-            nlp_res = nlp_classifier.classify_tender(target_tender)
-            target_tender["domain"] = nlp_res["domain"]
-            target_tender["nlp_category"] = nlp_res["domain_label"]
-            domain_folder = nlp_res["domain"]
-            date_folder = get_date_folder_name()
-
-            target_dir = os.path.join(downloads_dir, domain_folder, date_folder, sanitized_bid)
-            save_path = os.path.join(target_dir, f"{sanitized_bid}.pdf")
-
-            existing_path = find_existing_pdf_file(sanitized_bid, downloads_dir)
-            pdf_location = None
-
-            if existing_path:
-                logger.info(f"RFP PDF already exists in local downloads cache: {existing_path}")
-                target_tender["downloaded"] = True
-                target_tender["local_pdf_path"] = existing_path
-                pdf_location = existing_path
-            else:
-                os.makedirs(target_dir, exist_ok=True)
-                logger.info(f"Downloading RFP PDF from: {pdf_url}...")
-                # HTTP-first with harvested cookies; browser fallback (BE-27)
-                cookie_header = "; ".join(
-                    f"{c['name']}={c['value']}" for c in context.cookies()
-                )
-                success = download_pdf_http(pdf_url, save_path, cookie_header)
-                if not success:
-                    success = download_rfp_pdf(context, pdf_url, save_path)
-                if success:
-                    target_tender["downloaded"] = True
-                    target_tender["local_pdf_path"] = paths.repo_relative(save_path)
-                    pdf_location = save_path
-                else:
-                    target_tender["downloaded"] = False
-                    logger.error("Download failed for RFP PDF.")
-
-            # Scan and analyze RFP PDF (manual path: still scores date_window from dates)
-            scoring_cfg = load_scoring_config()
-            company_profile = load_company_profile()
-            if target_tender["downloaded"] and pdf_location and os.path.exists(pdf_location):
-                logger.info("Scanning and scoring RFP PDF contents...")
-                analysis = analyze_rfp_pdf(
-                    pdf_location,
-                    start_date_str=target_tender.get("start_date"),
-                    end_date_str=target_tender.get("end_date"),
-                    scoring_config=scoring_cfg,
-                    company_profile=company_profile,
-                    card_meta=_card_meta(target_tender),
-                )
-                if analysis:
-                    if analysis.get("auto_reject"):
-                        finalize_auto_reject(analysis)
-                    apply_verdict(target_tender, analysis)
-            else:
-                apply_verdict(
-                    target_tender,
-                    analyze_from_card(target_tender, scoring_cfg, company_profile),
-                )
-
-            # If the user previously searched for it, update the keyword or preserve it
-            if bid_no in all_tenders:
-                existing = all_tenders[bid_no]
-                kw_list = [k.strip() for k in existing["keyword"].split(",")]
-                if "MANUAL_REQUEST" not in kw_list:
-                    kw_list.append("MANUAL_REQUEST")
-                target_tender["keyword"] = ", ".join(kw_list)
-                # Preserve a manually pinned status across re-acquisition
-                if existing.get("status_source") == "manual":
-                    target_tender["status_source"] = "manual"
-                    target_tender["status"] = existing.get("status", target_tender.get("status"))
-            else:
-                target_tender["keyword"] = "MANUAL_REQUEST"
-
-            # Save or update in database
-            all_tenders[bid_no] = target_tender
-            stored = save_metadata(list(all_tenders.values()), tenders_dir)
-            auto_export_summary(tenders_dir, downloads_dir)
-            logger.info(f"Successfully processed and updated metadata for Bid: {bid_no}")
-
-            browser.close()
-            # Return the stored record: a status the user pinned while this
-            # acquisition ran is merged in during the save.
-            return next(
-                (r for r in stored if r.get("bid_no") == bid_no), target_tender
-            )
-
-    finally:
-        logging_setup.end_scrape_session()
-        logging_setup.detach_handler(cb_handler)
 
 def external_tender_to_record(item, now_str=None):
     """Map one adapter-normalized tender onto GeMSentry's metadata schema."""
@@ -781,10 +447,18 @@ def external_tender_to_record(item, now_str=None):
         "start_date": item.get("published_date") or now_str,
         "end_date": item.get("closing_date") or "N/A",
         "est_value_inr": item.get("est_value") or None,
+        "emd_amount": (
+            int(round(float(item.get("emd_amount"))))
+            if item.get("emd_amount") is not None
+            and (bool((item.get("raw_data") or {}).get("emd_verified")) or float(item.get("emd_amount")) > 0)
+            else None
+        ),
+        "portal_url": item.get("url") or "",
+        "raw_data": dict(item.get("raw_data") or {}),
         "pdf_url": item.get("pdf_url") or item.get("url") or "",
         "source_id": item.get("source_id", "external"),
         "source_name": item.get("source_name", "External Portal"),
-        "keyword": "multi-source",
+        "keyword": ", ".join(str(k).strip() for k in (item.get("matched_keywords") or []) if str(k).strip()) or "multi-source",
         "downloaded": False,
         "local_pdf_path": "",
         "first_seen": today_iso(),
@@ -794,7 +468,7 @@ def external_tender_to_record(item, now_str=None):
     }
 
 
-def ingest_external_tenders(external_tenders, tenders_dir=None, downloads_dir=None):
+def ingest_external_tenders(external_tenders, tenders_dir=None, downloads_dir=None, fetch_pdfs=False):
     """Score and persist tenders collected from the non-GeM portal adapters.
 
     Returns the number of newly ingested tenders. Passing ``tenders_dir`` /
@@ -811,14 +485,44 @@ def ingest_external_tenders(external_tenders, tenders_dir=None, downloads_dir=No
     # Keyed by bid_no, so the duplicate check is a dict lookup rather than a
     # scan of every record already on disk for every incoming tender.
     records = load_existing_metadata(tenders_dir)
+    os.makedirs(downloads_dir, exist_ok=True)
     scoring_cfg = load_scoring_config()
+    registry = SourceRegistry() if fetch_pdfs else None
+    host_index = build_host_index(registry.sources) if registry else {}
+    tls_by_source = {
+        str(s.get("id")): bool(s.get("verify_tls", True))
+        for s in (registry.sources if registry else ())
+    }
 
     new_count = 0
+    updated_count = 0
     now_str = datetime.datetime.now().strftime("%d-%m-%Y %H:%M:%S")
 
     for item in external_tenders:
         bid_no = item.get("tender_id")
-        if not bid_no or bid_no in records:
+        if not bid_no:
+            continue
+        if bid_no in records:
+            existing = records[bid_no]
+            incoming = external_tender_to_record(item, now_str)
+            changed = False
+            for field in ("title", "department", "end_date", "pdf_url", "portal_url", "est_value_inr", "emd_amount"):
+                val = incoming.get(field)
+                if val not in (None, "", "N/A") and existing.get(field) != val:
+                    existing[field] = val
+                    changed = True
+            inc_raw = incoming.get("raw_data") or {}
+            if inc_raw:
+                cur_raw = existing.setdefault("raw_data", {})
+                for rk, rv in inc_raw.items():
+                    if rv not in (None, "") and cur_raw.get(rk) != rv:
+                        cur_raw[rk] = rv
+                        changed = True
+            if changed and not existing.get("downloaded"):
+                analysis = analyze_from_card(existing, scoring_cfg, company_profile)
+                apply_verdict(existing, analysis)
+                existing["score"] = analysis.get("score")
+                updated_count += 1
             continue
 
         record = external_tender_to_record(item, now_str)
@@ -831,14 +535,24 @@ def ingest_external_tenders(external_tenders, tenders_dir=None, downloads_dir=No
                 bid_no, date_info.get("detail") or "outside actionable date window",
             )
             continue
+        nlp_res = nlp_classifier.classify_tender(record)
+        record["domain"] = nlp_res["domain"]
+        record["nlp_category"] = nlp_res["domain_label"]
         analysis = analyze_from_card(record, scoring_cfg, company_profile)
+        if fetch_pdfs and analysis.get("business_line") is not None:
+            pdf_analysis = _try_download_and_analyze_external_pdf(
+                record, date_info, downloads_dir, host_index, tls_by_source, scoring_cfg, company_profile
+            )
+            if pdf_analysis is not None:
+                analysis = pdf_analysis
+        apply_verdict(record, analysis)
         record["analysis"] = analysis
         record["score"] = analysis.get("score")
 
         records[bid_no] = record
         new_count += 1
 
-    if new_count:
+    if new_count or updated_count:
         save_metadata(list(records.values()), tenders_dir)
         auto_export_summary(tenders_dir, downloads_dir)
         logger.info("Ingested %d new external tender(s) from multi-source portals.", new_count)

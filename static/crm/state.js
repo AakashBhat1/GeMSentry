@@ -10,10 +10,21 @@
     const CRMState = {
         initialized: false,
         currentUser: null,
-        activeMode: 'inbox', // 'inbox' | 'folders' | 'master' | 'admin'
+        activeMode: 'inbox', // 'inbox' | 'shortlist' | 'vendor_selected' | 'vendor_scraped' | 'folders' | 'master' | 'admin'
         companies: [],
         subfolders: [],
         counts: { by_company: {}, by_subfolder: {} },
+        vendorPortal: {
+            selectedCompanyId: 'rajiv_mital',
+            splitView: false,
+            searchQuery: '',
+            decisionFilter: '',
+            deadlineFilter: 'realistic',
+            selectedItems: [],
+            scrapedItems: [],
+            counts: { selected_total: 0, scraped_total: 0, archived_hidden: 0 },
+            activeRefCode: null
+        },
         assignmentsByBid: {},
         inbox: {
             selectedBidNo: null,
@@ -32,6 +43,7 @@
             searchQuery: '',
             stageFilter: '',
             decisionFilter: '',
+            deadlineFilter: 'realistic',
             tenders: [],
             selectedCrmTenderId: null,
             selectedTenderObj: null,
@@ -204,13 +216,26 @@
 
         updateModeBarPermissions() {
             const adminOnly = this.isAdmin();
+            const vendorUser = this.isVendor();
             const tabInbox = document.getElementById('crmModeTabInbox');
+            const tabShortlist = document.getElementById('crmModeTabShortlist');
+            const tabVendorSelected = document.getElementById('crmModeTabVendorSelected');
+            const tabVendorScraped = document.getElementById('crmModeTabVendorScraped');
             const tabFolders = document.getElementById('crmModeTabFolders');
             const tabMaster = document.getElementById('crmModeTabMaster');
             const tabAdmin = document.getElementById('crmModeTabAdmin');
             const inboxActions = document.getElementById('crmInboxToolbarActions');
 
             if (tabInbox) tabInbox.style.display = adminOnly ? 'inline-flex' : 'none';
+            if (tabShortlist) tabShortlist.style.display = adminOnly ? 'inline-flex' : 'none';
+            if (tabVendorSelected) {
+                tabVendorSelected.style.display = (vendorUser || adminOnly) ? 'inline-flex' : 'none';
+                const lbl = document.getElementById('crmVendorSelectedLabel');
+                if (lbl) lbl.textContent = adminOnly ? '🏢 Vendor Portal' : '⭐ Selected Tenders';
+            }
+            if (tabVendorScraped) {
+                tabVendorScraped.style.display = vendorUser ? 'inline-flex' : 'none';
+            }
             if (tabFolders) tabFolders.style.display = 'inline-flex';
             if (tabMaster) tabMaster.style.display = adminOnly ? 'inline-flex' : 'none';
             if (tabAdmin) tabAdmin.style.display = adminOnly ? 'inline-flex' : 'none';
@@ -223,13 +248,25 @@
                     .reduce((acc, v) => acc + (Number(v) || 0), 0);
                 foldersBadge.textContent = String(totalFoldersCount);
             }
+            this.updateVendorFeedBadges();
+        },
+
+        updateVendorFeedBadges() {
+            const selBadge = document.getElementById('crmVendorSelectedBadge');
+            const scrBadge = document.getElementById('crmVendorScrapedBadge');
+            const c = (this.vendorPortal && this.vendorPortal.counts) || {};
+            if (selBadge) selBadge.textContent = String(c.selected_total || 0);
+            if (scrBadge) scrBadge.textContent = String(c.scraped_total || 0);
         },
 
         switchMode(mode) {
             const isAdmin = this.isAdmin();
-            let targetMode = mode || (isAdmin ? 'inbox' : 'folders');
-            if (!isAdmin && targetMode !== 'folders') {
-                targetMode = 'folders';
+            const isVendor = this.isVendor();
+            const defaultMode = isAdmin ? 'inbox' : (isVendor ? 'vendor_selected' : 'folders');
+            let targetMode = mode || defaultMode;
+            const allowedNonAdmin = new Set(['folders', 'vendor_selected', 'vendor_scraped']);
+            if (!isAdmin && !allowedNonAdmin.has(targetMode)) {
+                targetMode = defaultMode;
             }
 
             if (targetMode === 'master') {
@@ -240,28 +277,45 @@
             }
 
             this.activeMode = targetMode;
+            const isVendorMode = targetMode === 'vendor_selected' || targetMode === 'vendor_scraped';
 
             // Update active tab styling
             const tabMap = {
                 inbox: document.getElementById('crmModeTabInbox'),
+                shortlist: document.getElementById('crmModeTabShortlist'),
+                vendor_selected: document.getElementById('crmModeTabVendorSelected'),
+                vendor_scraped: document.getElementById('crmModeTabVendorScraped'),
                 folders: document.getElementById('crmModeTabFolders'),
                 admin: document.getElementById('crmModeTabAdmin')
             };
             Object.entries(tabMap).forEach(([k, btn]) => {
-                if (btn) btn.classList.toggle('active', k === targetMode);
+                if (!btn) return;
+                if (isAdmin && k === 'vendor_selected') {
+                    btn.classList.toggle('active', isVendorMode);
+                } else {
+                    btn.classList.toggle('active', k === targetMode);
+                }
             });
 
             const mainContainer = document.getElementById('mainContainer');
+            const shortlistSection = document.getElementById('crmShortlistWorkspace');
+            const vendorSection = document.getElementById('crmVendorPortalWorkspace');
             const foldersSection = document.getElementById('crmFoldersWorkspace');
             const adminSection = document.getElementById('crmAdminWorkspace');
             const inboxActions = document.getElementById('crmInboxToolbarActions');
 
             if (mainContainer) mainContainer.style.display = targetMode === 'inbox' ? 'flex' : 'none';
+            if (shortlistSection) shortlistSection.style.display = targetMode === 'shortlist' ? 'block' : 'none';
+            if (vendorSection) vendorSection.style.display = isVendorMode ? 'block' : 'none';
             if (foldersSection) foldersSection.style.display = targetMode === 'folders' ? 'block' : 'none';
             if (adminSection) adminSection.style.display = targetMode === 'admin' ? 'block' : 'none';
             if (inboxActions) inboxActions.style.display = (isAdmin && targetMode === 'inbox') ? 'flex' : 'none';
 
-            if (targetMode === 'folders' && window.CRMFoldersView) {
+            if (isVendorMode && window.CRMVendorPortalView) {
+                window.CRMVendorPortalView.activate(targetMode === 'vendor_scraped' ? 'scraped' : 'selected');
+            } else if (targetMode === 'shortlist' && window.CRMPortalShortlistView) {
+                window.CRMPortalShortlistView.activate();
+            } else if (targetMode === 'folders' && window.CRMFoldersView) {
                 window.CRMFoldersView.activate();
             } else if (targetMode === 'admin' && window.CRMAdminView) {
                 window.CRMAdminView.activate();

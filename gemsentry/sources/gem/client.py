@@ -1,11 +1,15 @@
 """GeM bidplus HTTP/Playwright client and card parsing."""
 
 import datetime
+import errno
+import http.client
 import json
 import os
 import random
 import re
 import socket
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -33,6 +37,8 @@ DEFAULT_DOWNLOAD_TIMEOUT = 15
 # the whole keyword job is bounded separately so pagination cannot stall.
 DEFAULT_SEARCH_TIMEOUT = 20
 DEFAULT_SEARCH_RETRIES = 1
+DEFAULT_CONNECTION_ATTEMPTS = 3
+DEFAULT_INTER_PAGE_JITTER = (0.2, 0.5)
 DEFAULT_KEYWORD_DEADLINE = 60
 DEFAULT_AUTO_SEARCH_DEADLINE = 300
 MAX_SEARCH_PAGES = 1000
@@ -114,7 +120,7 @@ def looks_like_pdf_url(url):
     path = urllib.parse.urlparse(lower).path
     if path.endswith(".pdf"):
         return True
-    if "showbiddocument" in path or "showradocument" in path:
+    if "showbiddocument" in path or "showradocument" in path or "viewdocumentpt" in path:
         return True
     return False
 
@@ -376,7 +382,8 @@ def is_gem_url(url):
 
 def download_pdf_http(pdf_url, save_path, cookie_header,
                       referer="https://bidplus.gem.gov.in/all-bids",
-                      timeout=DEFAULT_DOWNLOAD_TIMEOUT):
+                      timeout=DEFAULT_DOWNLOAD_TIMEOUT,
+                      retries=1):
     """
     Fast raw-HTTP PDF download using the harvested browser session cookies
     (BE-27) — ~0.3–1s vs 2–4s for a full Playwright page. Thread-safe.
@@ -400,14 +407,22 @@ def download_pdf_http(pdf_url, save_path, cookie_header,
             headers["Cookie"] = cookie_header
         else:
             logger.debug("Withholding GeM session cookie from non-GeM host: %s", pdf_url)
-    try:
-        req = urllib.request.Request(pdf_url, headers=headers)
-        with _current_urlopen()(req, context=_SSL_CTX, timeout=timeout) as resp:
-            body = resp.read()
-            content_type = resp.headers.get("Content-Type", "") if getattr(resp, "headers", None) else ""
-        return _save_pdf_body(body, save_path, content_type, source=pdf_url)
-    except Exception as e:
-        logger.debug("HTTP download failed for %s: %s", pdf_url, e)
+    attempts = 1 + max(0, int(retries))
+    for attempt in range(1, attempts + 1):
+        try:
+            req = urllib.request.Request(pdf_url, headers=headers)
+            with _current_urlopen()(req, context=_SSL_CTX, timeout=timeout) as resp:
+                body = resp.read()
+                content_type = resp.headers.get("Content-Type", "") if getattr(resp, "headers", None) else ""
+            return _save_pdf_body(body, save_path, content_type, source=pdf_url)
+        except Exception as e:
+            if attempt < attempts and (
+                _is_timeout(e) or _is_transient_http_error(e) or _is_transient_connection_error(e)
+            ):
+                time.sleep(random.uniform(0.3, 0.7))
+                continue
+            logger.debug("HTTP download failed for %s: %s", pdf_url, e)
+            break
     return False
 
 
@@ -590,19 +605,239 @@ def doc_to_tender(doc, keyword):
 _SSL_CTX = build_verified_ssl_context()
 
 
+def _iter_exception_chain(exc):
+    """Yield ``exc`` and any wrapped reason/cause/context without cycling."""
+    queue = [exc]
+    seen = set()
+    while queue:
+        cur = queue.pop(0)
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        yield cur
+        if isinstance(cur, BaseException):
+            reason = getattr(cur, "reason", None)
+            if isinstance(reason, BaseException):
+                queue.append(reason)
+            if cur.__cause__ is not None:
+                queue.append(cur.__cause__)
+            if cur.__context__ is not None:
+                queue.append(cur.__context__)
+
+
 def _is_timeout(exc):
-    if isinstance(exc, (TimeoutError, socket.timeout, KeywordSearchTimeout)):
-        return True
-    if isinstance(exc, urllib.error.URLError):
-        reason = getattr(exc, "reason", None)
-        if isinstance(reason, (TimeoutError, socket.timeout)):
+    for item in _iter_exception_chain(exc):
+        if isinstance(item, (TimeoutError, socket.timeout, KeywordSearchTimeout)):
             return True
-        return "timed out" in str(exc).lower()
-    return "timed out" in str(exc).lower()
+        if isinstance(item, urllib.error.URLError):
+            reason = getattr(item, "reason", None)
+            if isinstance(reason, (TimeoutError, socket.timeout)):
+                return True
+        if "timed out" in str(item).lower():
+            return True
+    return False
 
 
 def _is_transient_http_error(exc):
     return isinstance(exc, urllib.error.HTTPError) and exc.code in {408, 429, 500, 502, 503, 504}
+
+
+_TRANSIENT_CONN_ERRNOS = {
+    errno.ECONNRESET,
+    errno.ECONNABORTED,
+    errno.EPIPE,
+    10053,  # WSAECONNABORTED on Windows
+    10054,  # WSAECONNRESET on Windows
+}
+_TRANSIENT_CONN_PHRASES = (
+    "remote end closed connection",
+    "connection reset",
+    "connection aborted",
+    "broken pipe",
+    "eof occurred in violation of protocol",
+    "unexpected_eof_while_reading",
+)
+
+
+def _is_transient_connection_error(exc):
+    """True for socket resets, RemoteDisconnected, BrokenPipe, and transient SSL EOFs."""
+    chain = list(_iter_exception_chain(exc))
+    if any(isinstance(item, ssl.SSLCertVerificationError) for item in chain):
+        return False
+    for item in chain:
+        if isinstance(
+            item,
+            (
+                http.client.RemoteDisconnected,
+                http.client.IncompleteRead,
+                ConnectionError,
+                EOFError,
+                ssl.SSLEOFError,
+            ),
+        ):
+            return True
+        if isinstance(item, ssl.SSLError):
+            low = str(item).lower()
+            if any(tok in low for tok in ("eof", "reset", "broken pipe", "aborted", "closed")):
+                return True
+        if isinstance(item, OSError) and getattr(item, "errno", None) in _TRANSIENT_CONN_ERRNOS:
+            return True
+        reason = getattr(item, "reason", None) if isinstance(item, urllib.error.URLError) else None
+        text = f"{item} {reason or ''}".lower()
+        if any(phrase in text for phrase in _TRANSIENT_CONN_PHRASES):
+            return True
+    return False
+
+
+def classify_query_error(exc) -> str:
+    """Short diagnostic label for warnings and failure summaries."""
+    if exc is None:
+        return "unknown error"
+    if isinstance(exc, SessionBlocked):
+        return "SessionBlocked"
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 403:
+            return "SessionBlocked"
+        return f"HTTP {exc.code}"
+    chain = list(_iter_exception_chain(exc))
+    for item in chain:
+        if isinstance(item, http.client.RemoteDisconnected):
+            return "RemoteDisconnected"
+    for item in chain:
+        if isinstance(item, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, ssl.SSLEOFError)):
+            return type(item).__name__
+    if _is_transient_connection_error(exc):
+        return "connection error"
+    if _is_timeout(exc):
+        return "timeout"
+    return type(exc).__name__
+
+
+class GemRateLimiter:
+    """Shared rate-limit cooldown across concurrent GeM search workers."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cooldown_until = 0.0
+        self._epoch = 0
+        self.rate_limit_hits = 0
+
+    def record_429(self, retry_after: float | None = None) -> tuple[int, float]:
+        base_window = 4.0 + random.uniform(0.0, 4.0)
+        jitter = random.uniform(0.25, 1.0)
+        wait_s = max(float(retry_after or 0.0), base_window) + jitter
+        now_mono = time.monotonic()
+        with self._lock:
+            self._epoch += 1
+            self.rate_limit_hits += 1
+            target = now_mono + wait_s
+            if target > self._cooldown_until:
+                self._cooldown_until = target
+            return self._epoch, max(0.0, self._cooldown_until - now_mono)
+
+    def wait_if_needed(self, max_wait: float | None = None, skip_epoch: int | None = None) -> float:
+        with self._lock:
+            if skip_epoch is not None and self._epoch == skip_epoch:
+                return 0.0
+            delay = self._cooldown_until - time.monotonic()
+        if delay <= 0:
+            return 0.0
+        delay += random.uniform(0.05, 0.35)
+        if max_wait is not None:
+            delay = min(delay, max(0.0, max_wait))
+        if delay > 0:
+            time.sleep(delay)
+        return delay
+
+
+class _CachedQueryEntry:
+    def __init__(self):
+        self.done = threading.Event()
+        self.cards: list[dict] = []
+        self.scanned: int = 0
+        self.outside_dates: int = 0
+        self.error: Exception | None = None
+        self.failed_page: int | None = None
+        self.page_limit_reached: bool = False
+
+
+class GemQueryCache:
+    """Per-run singleflight cache of raw GeM search results keyed by query parameters."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries: dict[tuple, _CachedQueryEntry] = {}
+        self.cache_hits = 0
+        self.unique_fetches = 0
+
+    def get_or_fetch(self, key: tuple, fetch_fn, wait_timeout: float | None = None) -> tuple[_CachedQueryEntry, bool]:
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None:
+                self.cache_hits += 1
+                is_owner = False
+            else:
+                existing = _CachedQueryEntry()
+                self._entries[key] = existing
+                self.unique_fetches += 1
+                is_owner = True
+
+        if not is_owner:
+            existing.done.wait(timeout=wait_timeout)
+            return existing, True
+
+        try:
+            fetch_fn(existing)
+        except Exception as exc:
+            existing.error = exc
+            raise
+        finally:
+            existing.done.set()
+        return existing, False
+
+    def invalidate_failed(self) -> int:
+        """Drop failed entries (excluding HTTP 404 zero-hit aliases) before session retry."""
+        removed = 0
+        with self._lock:
+            for key in list(self._entries):
+                entry = self._entries[key]
+                if not entry.done.is_set() or entry.error is None:
+                    continue
+                if isinstance(entry.error, urllib.error.HTTPError) and entry.error.code == 404:
+                    continue
+                del self._entries[key]
+                removed += 1
+        return removed
+
+    def summary(self) -> dict:
+        """Aggregate unique query outcomes recorded in this cache."""
+        with self._lock:
+            entries = [e for e in self._entries.values() if e.done.is_set()]
+        succeeded = 0
+        failed = 0
+        page1_failed = 0
+        scanned = 0
+        errors: list[str] = []
+        for entry in entries:
+            scanned += entry.scanned
+            if entry.error is None or (
+                isinstance(entry.error, urllib.error.HTTPError) and entry.error.code == 404
+            ):
+                succeeded += 1
+            else:
+                failed += 1
+                if entry.failed_page == 1:
+                    page1_failed += 1
+                errors.append(classify_query_error(entry.error))
+        return {
+            "unique_queries_total": len(entries),
+            "unique_queries_succeeded": succeeded,
+            "unique_queries_failed": failed,
+            "unique_page1_failed": page1_failed,
+            "cache_hits": self.cache_hits,
+            "listings_scanned": scanned,
+            "error_types": errors,
+        }
 
 
 def _retry_after(exc):
@@ -649,6 +884,214 @@ def _post_search_page(keyword, cookie_header, csrf_token, page_num, sort_order,
         return result
 
 
+def _fetch_page_with_retries(
+    keyword,
+    query,
+    cookie_header,
+    csrf_token,
+    page_num,
+    sort_order,
+    timeout,
+    retries,
+    started,
+    deadline,
+    stop_event=None,
+    rate_limiter: GemRateLimiter | None = None,
+):
+    """Fetch a single search page with transient HTTP/connection retries and 429 cooldown."""
+    if stop_event is not None and stop_event.is_set():
+        raise SessionBlocked()
+
+    remaining = deadline - (time.monotonic() - started)
+    if remaining <= 0:
+        logger.error(
+            "Keyword '%s' hit the %ss wall-clock deadline on page %d; failing fast.",
+            keyword, deadline, page_num,
+        )
+        return None, KeywordSearchTimeout("keyword deadline reached"), 0, 0
+
+    if page_num > 1:
+        jitter = min(random.uniform(*DEFAULT_INTER_PAGE_JITTER), max(0.0, remaining))
+        if jitter > 0:
+            time.sleep(jitter)
+
+    max_attempts = 1 + max(0, int(retries))
+    attempt = 1
+    last_error = None
+    page_timeout = min(timeout, max(0.0, deadline - (time.monotonic() - started)))
+    waited_epoch = None
+
+    while attempt <= max_attempts:
+        if stop_event is not None and stop_event.is_set():
+            raise SessionBlocked()
+        remaining = deadline - (time.monotonic() - started)
+        if remaining <= 0:
+            last_error = KeywordSearchTimeout("keyword deadline reached")
+            break
+        if rate_limiter is not None:
+            rate_limiter.wait_if_needed(max_wait=remaining, skip_epoch=waited_epoch)
+            remaining = deadline - (time.monotonic() - started)
+            if remaining <= 0:
+                last_error = KeywordSearchTimeout("keyword deadline reached")
+                break
+
+        page_timeout = min(timeout, remaining)
+        try:
+            res_json = _post_search_page(
+                query, cookie_header, csrf_token, page_num, sort_order,
+                timeout=page_timeout,
+            )
+            if not isinstance(res_json, dict) or "response" not in res_json:
+                raise SessionBlocked()
+            return res_json, None, attempt, page_timeout
+        except Exception as exc:
+            if (
+                isinstance(exc, SessionBlocked)
+                or (isinstance(exc, urllib.error.HTTPError) and exc.code == 403)
+            ):
+                if stop_event is not None:
+                    stop_event.set()
+                raise SessionBlocked() from exc
+
+            last_error = exc
+            is_conn_err = _is_transient_connection_error(exc)
+            if is_conn_err and int(retries) > 0:
+                max_attempts = max(max_attempts, DEFAULT_CONNECTION_ATTEMPTS)
+
+            is_retryable = _is_timeout(exc) or _is_transient_http_error(exc) or is_conn_err
+            if is_retryable and attempt < max_attempts:
+                retry_after = _retry_after(exc)
+                is_429 = isinstance(exc, urllib.error.HTTPError) and exc.code == 429
+                if is_429:
+                    if rate_limiter is not None:
+                        waited_epoch, _ = rate_limiter.record_429(retry_after=retry_after)
+                    if retry_after is not None:
+                        raw_backoff = max(2 ** (attempt - 1) + random.uniform(0, 0.25), retry_after)
+                    else:
+                        raw_backoff = 4.0 * (2 ** (attempt - 1)) + random.uniform(0.5, 2.0)
+                elif is_conn_err:
+                    raw_backoff = (2 ** attempt - 0.5) + random.uniform(0.0, 0.5)
+                else:
+                    raw_backoff = 2 ** (attempt - 1) + random.uniform(0, 0.25)
+
+                backoff = min(raw_backoff, max(0.0, deadline - (time.monotonic() - started)))
+                logger.warning(
+                    "Keyword '%s' (query '%s') page %d temporarily failed (attempt %d/%d, %ss); retrying in %.1fs.",
+                    keyword, query, page_num, attempt, max_attempts, page_timeout, backoff,
+                )
+                if backoff > 0:
+                    time.sleep(backoff)
+                attempt += 1
+                continue
+            break
+
+    return None, last_error, max_attempts, page_timeout
+
+
+def _populate_raw_query_entry(
+    entry: _CachedQueryEntry,
+    *,
+    keyword: str,
+    query: str,
+    cookie_header: str,
+    csrf_token: str | None,
+    safety_max_pages: int,
+    sort_order: str,
+    min_days_left,
+    max_days_left,
+    timeout: float,
+    retries: int,
+    started: float,
+    deadline: float,
+    now: datetime.datetime,
+    stop_event=None,
+    rate_limiter: GemRateLimiter | None = None,
+):
+    """Fetch all pages of a unique GeM sub-query once and store date-filtered cards."""
+    seen_documents: set[str] = set()
+    for page_num in range(1, safety_max_pages + 1):
+        res_json, page_err, attempts_used, page_timeout = _fetch_page_with_retries(
+            keyword,
+            query,
+            cookie_header,
+            csrf_token,
+            page_num,
+            sort_order,
+            timeout,
+            retries,
+            started,
+            deadline,
+            stop_event=stop_event,
+            rate_limiter=rate_limiter,
+        )
+        if page_err is not None:
+            entry.error = page_err
+            entry.failed_page = page_num
+            if not (isinstance(page_err, urllib.error.HTTPError) and page_err.code == 404):
+                if _is_timeout(page_err):
+                    logger.error(
+                        "Keyword '%s' (query '%s') page %d timed out after %s attempt(s) "
+                        "(%ss each). Failing fast: %s",
+                        keyword, query, page_num, attempts_used or 1, page_timeout, page_err,
+                    )
+                else:
+                    logger.warning(
+                        "API request failed for keyword '%s' (query '%s') page %d: %s",
+                        keyword, query, page_num, page_err,
+                    )
+            break
+
+        docs = (
+            (res_json or {})
+            .get("response", {})
+            .get("response", {})
+            .get("docs", [])
+        )
+        if not docs:
+            break
+        document_keys = {
+            str(_first_doc_value(doc, "id", "b_id", "b_bid_number", default=json.dumps(doc, sort_keys=True)))
+            for doc in docs
+        }
+        if document_keys <= seen_documents:
+            logger.warning("Search incomplete for query '%s': GeM repeated results on page %d.", query, page_num)
+            break
+        seen_documents.update(document_keys)
+        entry.scanned += len(docs)
+
+        for doc in docs:
+            t = doc_to_tender(doc, "")
+            bid_no = t.get("bid_no")
+            if not bid_no:
+                continue
+            if min_days_left is not None or max_days_left is not None:
+                end_dt = parse_gem_date(t.get("end_date"))
+                if not end_dt:
+                    entry.outside_dates += 1
+                    continue
+                rem_days = (end_dt - now).total_seconds() / 86400.0
+                min_d = float(min_days_left) if min_days_left is not None else 0.0
+                max_d = float(max_days_left) if max_days_left is not None else 9999.0
+                if not (min_d <= rem_days <= max_d):
+                    entry.outside_dates += 1
+                    continue
+            entry.cards.append(t)
+
+        total_found = (res_json or {}).get("response", {}).get("response", {}).get("numFound")
+        if total_found is not None:
+            try:
+                if entry.scanned >= int(total_found):
+                    break
+            except (ValueError, TypeError):
+                pass
+    else:
+        entry.page_limit_reached = True
+        logger.warning(
+            "Search incomplete for query '%s': page limit %d reached; more results may exist.",
+            query, safety_max_pages,
+        )
+
+
 def fetch_keyword_bids_api(
     keyword,
     cookie_header,
@@ -662,6 +1105,10 @@ def fetch_keyword_bids_api(
     retries=DEFAULT_SEARCH_RETRIES,
     deadline=None,
     stop_event=None,
+    query_cache: GemQueryCache | None = None,
+    rate_limiter: GemRateLimiter | None = None,
+    telemetry: dict | None = None,
+    profile: dict | None = None,
 ):
     tenders = []
     seen_bid_nos = set()
@@ -672,7 +1119,20 @@ def fetch_keyword_bids_api(
     matching_target_count = 0
     now = datetime.datetime.now()
     started = time.monotonic()
-    plan = build_search_plan(keyword)
+    plan = build_search_plan(keyword, profile=profile) if profile is not None else build_search_plan(keyword)
+
+    if telemetry is not None:
+        telemetry.update({
+            "keyword": keyword,
+            "queries_total": 0,
+            "queries_succeeded": 0,
+            "queries_failed": 0,
+            "page1_failures": 0,
+            "connection_failures": 0,
+            "listings_scanned": 0,
+            "cache_hits": 0,
+            "error_types": [],
+        })
 
     if len(plan.queries) > 1:
         logger.info(
@@ -680,82 +1140,166 @@ def fetch_keyword_bids_api(
             keyword, len(plan.queries), ", ".join(plan.queries),
         )
 
-    for search_query in plan.queries:
+    for query_idx, search_query in enumerate(plan.queries):
         if stop_event is not None and stop_event.is_set():
             raise SessionBlocked()
         if target_count and matching_target_count >= target_count:
             break
         if deadline - (time.monotonic() - started) <= 0:
             logger.warning("Search incomplete for '%s': %ss deadline reached before all queries finished.", keyword, deadline)
+            if telemetry is not None and telemetry["queries_total"] == 0:
+                telemetry["queries_total"] += 1
+                telemetry["queries_failed"] += 1
+                telemetry["page1_failures"] += 1
+                telemetry["error_types"].append("timeout")
             break
         query = normalize_search_keyword(search_query)
         if query != (search_query or "").strip():
             logger.info("Query '%s' normalised to GeM query '%s'", search_query, query)
 
+        if telemetry is not None:
+            telemetry["queries_total"] += 1
+
+        # Deduplicate raw GeM query execution across concepts within a run when
+        # target_count is not constraining per-concept pagination.
+        if query_cache is not None and target_count is None:
+            cache_key = (
+                query.casefold(),
+                sort_order,
+                safety_max_pages,
+                min_days_left,
+                max_days_left,
+            )
+            wait_budget = max(1.0, deadline - (time.monotonic() - started))
+            entry, was_cached = query_cache.get_or_fetch(
+                cache_key,
+                lambda ent, _q=query: _populate_raw_query_entry(
+                    ent,
+                    keyword=keyword,
+                    query=_q,
+                    cookie_header=cookie_header,
+                    csrf_token=csrf_token,
+                    safety_max_pages=safety_max_pages,
+                    sort_order=sort_order,
+                    min_days_left=min_days_left,
+                    max_days_left=max_days_left,
+                    timeout=timeout,
+                    retries=retries,
+                    started=started,
+                    deadline=deadline,
+                    now=now,
+                    stop_event=stop_event,
+                    rate_limiter=rate_limiter,
+                ),
+                wait_timeout=wait_budget,
+            )
+            if isinstance(entry.error, SessionBlocked):
+                raise entry.error
+
+            if was_cached and telemetry is not None:
+                telemetry["cache_hits"] += 1
+
+            last_error = entry.error
+            failed_page = entry.failed_page
+            if last_error is not None:
+                if (
+                    query_idx > 0
+                    and isinstance(last_error, urllib.error.HTTPError)
+                    and last_error.code == 404
+                ):
+                    logger.debug(
+                        "Secondary query '%s' (keyword '%s') page %s returned HTTP 404 (0 results).",
+                        query, keyword, failed_page or 1,
+                    )
+                    last_error = None
+                elif query_idx == 0 and isinstance(last_error, urllib.error.HTTPError) and last_error.code == 404:
+                    logger.warning(
+                        "API request failed for keyword '%s' (query '%s') page %s: %s",
+                        keyword, query, failed_page or 1, last_error,
+                    )
+
+            excluded = 0
+            for raw_card in entry.cards:
+                bid_no = raw_card.get("bid_no")
+                if not bid_no or bid_no in seen_bid_nos:
+                    continue
+                t = {**raw_card, "keyword": plan.canonical_keyword}
+                if not matches_search_result(t, plan):
+                    excluded += 1
+                    continue
+                seen_bid_nos.add(bid_no)
+                tenders.append(t)
+                matching_target_count += 1
+
+            if telemetry is not None:
+                telemetry["listings_scanned"] += entry.scanned
+                if last_error is None:
+                    telemetry["queries_succeeded"] += 1
+                else:
+                    telemetry["queries_failed"] += 1
+                    if failed_page == 1:
+                        telemetry["page1_failures"] += 1
+                    if _is_transient_connection_error(last_error):
+                        telemetry["connection_failures"] += 1
+                    telemetry["error_types"].append(classify_query_error(last_error))
+
+            logger.info(
+                "Query '%s'%s: scanned %d listings; %d unrelated, %d outside date window; %d unique matches so far.",
+                query,
+                " (cached)" if was_cached else "",
+                entry.scanned,
+                excluded,
+                entry.outside_dates,
+                len(tenders),
+            )
+
+            if last_error is not None and not _is_transient_http_error(last_error):
+                break
+            continue
+
+        # Uncached path (direct call without query_cache, or target_count goal mode).
         last_error = None
+        failed_page = None
         seen_documents = set()
         scanned = 0
         excluded = 0
         outside_dates = 0
         for page_num in range(1, safety_max_pages + 1):
-            if stop_event is not None and stop_event.is_set():
-                raise SessionBlocked()
-            remaining = deadline - (time.monotonic() - started)
-            if remaining <= 0:
-                logger.error(
-                    "Keyword '%s' hit the %ss wall-clock deadline on page %d; failing fast.",
-                    keyword, deadline, page_num,
-                )
-                break
-
-            res_json = None
-            page_timeout = min(timeout, remaining)
-            attempts = 1 + max(0, int(retries))
-            for attempt in range(1, attempts + 1):
-                remaining = deadline - (time.monotonic() - started)
-                if remaining <= 0:
-                    last_error = KeywordSearchTimeout("keyword deadline reached")
-                    break
-                page_timeout = min(timeout, remaining)
-                try:
-                    res_json = _post_search_page(
-                        query, cookie_header, csrf_token, page_num, sort_order,
-                        timeout=page_timeout,
+            res_json, page_err, attempts_used, page_timeout = _fetch_page_with_retries(
+                keyword,
+                query,
+                cookie_header,
+                csrf_token,
+                page_num,
+                sort_order,
+                timeout,
+                retries,
+                started,
+                deadline,
+                stop_event=stop_event,
+                rate_limiter=rate_limiter,
+            )
+            if page_err is not None:
+                last_error = page_err
+                failed_page = page_num
+                if (
+                    query_idx > 0
+                    and isinstance(last_error, urllib.error.HTTPError)
+                    and last_error.code == 404
+                ):
+                    logger.debug(
+                        "Secondary query '%s' (keyword '%s') page %d returned HTTP 404 (0 results).",
+                        query, keyword, page_num,
                     )
-                    if not isinstance(res_json, dict) or "response" not in res_json:
-                        raise SessionBlocked()
                     last_error = None
                     break
-                except Exception as exc:
-                    if (isinstance(exc, SessionBlocked)
-                            or isinstance(exc, urllib.error.HTTPError) and exc.code == 403):
-                        if stop_event is not None:
-                            stop_event.set()
-                        raise SessionBlocked() from exc
-                    last_error = exc
-                    if (_is_timeout(exc) or _is_transient_http_error(exc)) and attempt < attempts:
-                        backoff = min(2 ** (attempt - 1) + random.uniform(0, 0.25),
-                                      max(0.0, deadline - (time.monotonic() - started)))
-                        retry_after = _retry_after(exc)
-                        if retry_after is not None:
-                            backoff = min(max(backoff, retry_after),
-                                          max(0.0, deadline - (time.monotonic() - started)))
-                        logger.warning(
-                            "Keyword '%s' (query '%s') page %d temporarily failed (attempt %d/%d, %ss); retrying in %.1fs.",
-                            keyword, query, page_num, attempt, attempts, page_timeout, backoff,
-                        )
-                        if backoff > 0:
-                            time.sleep(backoff)
-                        continue
-                    break
-
-            if last_error is not None:
                 if _is_timeout(last_error):
-                    logger.error(
-                        "Keyword '%s' (query '%s') page %d timed out after %s attempt(s) "
-                        "(%ss each). Failing fast: %s",
-                        keyword, query, page_num, attempts, page_timeout, last_error,
-                    )
+                    if attempts_used > 0:
+                        logger.error(
+                            "Keyword '%s' (query '%s') page %d timed out after %s attempt(s) "
+                            "(%ss each). Failing fast: %s",
+                            keyword, query, page_num, attempts_used, page_timeout, last_error,
+                        )
                 else:
                     logger.warning(
                         "API request failed for keyword '%s' (query '%s') page %d: %s",
@@ -771,8 +1315,6 @@ def fetch_keyword_bids_api(
             )
             if not docs:
                 break
-            # Track raw results, including rejected cards and RA children. A
-            # portal repeating a page must not consume the entire time budget.
             document_keys = {
                 str(_first_doc_value(doc, "id", "b_id", "b_bid_number", default=json.dumps(doc, sort_keys=True)))
                 for doc in docs
@@ -839,6 +1381,18 @@ def fetch_keyword_bids_api(
                 "Search incomplete for query '%s': page limit %d reached; more results may exist.",
                 query, safety_max_pages,
             )
+
+        if telemetry is not None:
+            telemetry["listings_scanned"] += scanned
+            if last_error is None:
+                telemetry["queries_succeeded"] += 1
+            else:
+                telemetry["queries_failed"] += 1
+                if failed_page == 1:
+                    telemetry["page1_failures"] += 1
+                if _is_transient_connection_error(last_error):
+                    telemetry["connection_failures"] += 1
+                telemetry["error_types"].append(classify_query_error(last_error))
 
         logger.info(
             "Query '%s': scanned %d listings; %d unrelated, %d outside date window; %d unique matches so far.",

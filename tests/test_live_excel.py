@@ -31,6 +31,9 @@ def temp_manager(tmp_path):
     mgr.update_count = 0
     mgr.created_at = None
     mgr.last_updated_at = None
+    mgr._resolve_tenders = lambda bids: [
+        {"bid_no": b, "title": "Test Bid", "status": "Pending Review"} for b in bids
+    ]
     yield mgr
     mgr._stop_event.set()
 
@@ -174,8 +177,16 @@ def test_build_curated_workbook_structure(tmp_path):
     assert ws_all.cell(row=1, column=6).value == "Bid Number"
 
 
-def test_api_live_excel_routes():
+def test_api_live_excel_routes(temp_manager, monkeypatch):
     from app import app
+    from gemsentry.web import live_excel as live_excel_web
+
+    monkeypatch.setattr(live_excel_web, "live_excel_manager", temp_manager)
+    monkeypatch.setattr(
+        temp_manager,
+        "_resolve_tenders",
+        lambda bids: [{"bid_no": b, "title": "Test Bid", "status": "Pending Review"} for b in bids],
+    )
 
     client = app.test_client()
 

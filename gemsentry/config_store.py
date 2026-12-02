@@ -160,7 +160,7 @@ def validate_scoring_config(payload):
         for opt_key in ("fit_min", "review_band", "unknown_buyer_subscore",
                         "turnover_gap_subscore", "weak_relevance_subscore",
                         "omnibus_min_items", "omnibus_min_match_ratio",
-                        "lone_acronym_max_len"):
+                        "lone_acronym_max_len", "external_card_unknown_subscore"):
             if opt_key in fit and fit[opt_key] is not None:
                 try:
                     v = float(fit[opt_key])
@@ -216,6 +216,16 @@ def validate_scoring_config(payload):
             # 0 disables the browser fallback entirely.
             if not (0 <= b <= 500):
                 return "download_policy.max_browser_fallbacks must be in [0, 500]."
+        if "fetch_custom_bid_annexures" in dp and dp["fetch_custom_bid_annexures"] is not None:
+            if not isinstance(dp["fetch_custom_bid_annexures"], bool):
+                return "download_policy.fetch_custom_bid_annexures must be a boolean."
+        if "max_annexures_per_bid" in dp and dp["max_annexures_per_bid"] is not None:
+            try:
+                m_annex = int(dp["max_annexures_per_bid"])
+            except (TypeError, ValueError):
+                return "download_policy.max_annexures_per_bid must be an integer."
+            if not (0 <= m_annex <= 20):
+                return "download_policy.max_annexures_per_bid must be in [0, 20]."
 
     return None
 

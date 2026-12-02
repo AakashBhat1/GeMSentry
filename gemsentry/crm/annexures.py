@@ -1,29 +1,20 @@
-"""GeM PDF embedded annexure extraction, filename classification, and SSRF-safe downloader."""
+"""GeM PDF embedded annexure extraction and filename classification."""
 
 from __future__ import annotations
 
-import hashlib
 import logging
-import mimetypes
 import os
 import re
 from typing import Any
-from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
-import certifi
-import requests
 from pypdf import PdfReader
+
+from gemsentry.sources.gem.policy import GEM_ANNEXURE_NOTICE
 
 logger = logging.getLogger("gemsentry.crm.annexures")
 
 DEFAULT_MAX_ANNEXURE_BYTES = 25 * 1024 * 1024  # 25 MiB
-MAX_REDIRECT_HOPS = 5
-STREAM_CHUNK_SIZE = 64 * 1024
-
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-)
 
 BOILERPLATE_SUBSTRINGS = (
     "gtc/pdfbydate",
@@ -259,251 +250,19 @@ def extract_pdf_annexure_links(pdf_path: str) -> list[dict[str, Any]]:
     return results
 
 
-def _extract_cd_filename(content_disposition: str) -> str | None:
-    if not content_disposition:
-        return None
-    # RFC 5987 filename*=UTF-8''...
-    m_star = re.search(r"filename\*\s*=\s*(?:UTF-8'')?([^;\r\n]+)", content_disposition, re.IGNORECASE)
-    if m_star:
-        return unquote(m_star.group(1).strip().strip("\"'"))
-    m_plain = re.search(r'filename\s*=\s*"([^"]+)"', content_disposition, re.IGNORECASE)
-    if m_plain:
-        return m_plain.group(1).strip()
-    m_unquoted = re.search(r"filename\s*=\s*([^;\r\n]+)", content_disposition, re.IGNORECASE)
-    if m_unquoted:
-        return m_unquoted.group(1).strip().strip("\"'")
-    return None
-
-
-def _create_verified_session() -> requests.Session:
-    session = requests.Session()
-    session.verify = certifi.where()
-    session.headers.update(
-        {
-            "User-Agent": USER_AGENT,
-            "Accept": "*/*",
-        }
-    )
-    return session
-
-
-def _unique_dest_path(dest_dir_abs: str, candidate_name: str, sha_prefix: str = "") -> tuple[str, str]:
-    clean = sanitize_filename(candidate_name)
-    stem, ext = os.path.splitext(clean)
-    target_name = clean
-    target_abs = os.path.abspath(os.path.join(dest_dir_abs, target_name))
-    if os.path.commonpath([dest_dir_abs, target_abs]) != dest_dir_abs:
-        raise ValueError("Resolved annexure destination escapes dossier directory.")
-
-    if not os.path.exists(target_abs):
-        return target_name, target_abs
-
-    suffix = f"_{sha_prefix[:8]}" if sha_prefix else "_2"
-    counter = 2
-    while os.path.exists(target_abs):
-        tag = suffix if counter == 2 and sha_prefix else f"_{counter}"
-        target_name = f"{stem[:140]}{tag}{ext}"
-        target_abs = os.path.abspath(os.path.join(dest_dir_abs, target_name))
-        if os.path.commonpath([dest_dir_abs, target_abs]) != dest_dir_abs:
-            raise ValueError("Resolved annexure destination escapes dossier directory.")
-        counter += 1
-    return target_name, target_abs
-
-
 def download_gem_annexures(
     links: list[dict[str, Any] | str],
     dest_dir: str,
-    timeout: int = 12,
-    max_bytes: int = DEFAULT_MAX_ANNEXURE_BYTES,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Download GeM annexures with strict host/TLS/redirect/size checks.
+    """GeM annexures are never fetched automatically (see ``gemsentry.sources.gem.policy``).
 
-    Returns ``(saved_files, warnings)``. Never raises on network or validation errors.
+    This stays the one entry point the CRM dossier and vendor-pack callers use,
+    so each of them shows the same notice instead of failing against GeM's
+    bot protection. Annexures now arrive in the manual import ZIP. Returns
+    ``(saved_files, warnings)``: nothing saved, and the notice when there were
+    links to fetch.
     """
-    saved_files: list[dict[str, Any]] = []
-    warnings: list[str] = []
     if not links:
-        return saved_files, warnings
-
-    dest_dir_abs = os.path.abspath(dest_dir)
-    os.makedirs(dest_dir_abs, exist_ok=True)
-
-    # Index existing SHA-256 digests in dest_dir to avoid re-saving identical bytes
-    existing_digests: set[str] = set()
-    try:
-        for existing_name in os.listdir(dest_dir_abs):
-            full = os.path.join(dest_dir_abs, existing_name)
-            if os.path.isfile(full):
-                h = hashlib.sha256()
-                with open(full, "rb") as fh:
-                    for chunk in iter(lambda: fh.read(STREAM_CHUNK_SIZE), b""):
-                        h.update(chunk)
-                existing_digests.add(h.hexdigest())
-    except OSError:
-        pass
-
-    session = _create_verified_session()
-    try:
-        for idx, item in enumerate(links, start=1):
-            if isinstance(item, str):
-                orig_url = item.strip()
-                hint_name = ""
-                hint_kind = ""
-            elif isinstance(item, dict):
-                orig_url = str(item.get("url") or "").strip()
-                hint_name = str(item.get("filename") or "").strip()
-                hint_kind = str(item.get("file_kind") or item.get("kind") or "").strip()
-            else:
-                continue
-
-            if not orig_url:
-                continue
-
-            if not is_safe_gem_url(orig_url):
-                warnings.append(f"Blocked non-GeM or insecure annexure URL: {orig_url}")
-                continue
-
-            current_url = orig_url
-            resp: requests.Response | None = None
-            try:
-                for _hop in range(MAX_REDIRECT_HOPS + 1):
-                    resp = session.get(
-                        current_url,
-                        timeout=timeout,
-                        stream=True,
-                        allow_redirects=False,
-                        verify=certifi.where(),
-                    )
-                    if resp.status_code in (301, 302, 303, 307, 308):
-                        loc = resp.headers.get("Location") or ""
-                        resp.close()
-                        resp = None
-                        if not loc:
-                            warnings.append(f"Redirect missing Location header for {orig_url}")
-                            break
-                        next_url = urljoin(current_url, loc)
-                        if not is_safe_gem_url(next_url):
-                            warnings.append(
-                                f"Blocked untrusted redirect from {orig_url} to {next_url}"
-                            )
-                            break
-                        current_url = next_url
-                        continue
-                    break
-                else:
-                    warnings.append(f"Too many redirects fetching {orig_url}")
-                    continue
-
-                if resp is None:
-                    continue
-
-                try:
-                    if resp.status_code >= 400:
-                        warnings.append(f"HTTP {resp.status_code} fetching {orig_url}")
-                        continue
-
-                    ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                    if ctype == "text/html":
-                        warnings.append(f"Skipped HTML portal error page for {orig_url}")
-                        continue
-
-                    clen = resp.headers.get("Content-Length")
-                    if clen:
-                        try:
-                            if int(clen) > max_bytes:
-                                warnings.append(
-                                    f"Skipped {orig_url}: Content-Length {clen} exceeds {max_bytes} byte cap."
-                                )
-                                continue
-                        except ValueError:
-                            pass
-
-                    cd_name = _extract_cd_filename(resp.headers.get("Content-Disposition") or "")
-                    candidate_name = (
-                        sanitize_filename(cd_name)
-                        if cd_name
-                        else sanitize_filename(hint_name or _filename_from_gem_url(current_url, idx))
-                    )
-
-                    tmp_path = os.path.join(dest_dir_abs, f".dl_{os.getpid()}_{idx}.tmp")
-                    digest = hashlib.sha256()
-                    total_bytes = 0
-                    too_large = False
-
-                    try:
-                        with open(tmp_path, "wb") as out_fh:
-                            for chunk in resp.iter_content(chunk_size=STREAM_CHUNK_SIZE):
-                                if not chunk:
-                                    continue
-                                total_bytes += len(chunk)
-                                if total_bytes > max_bytes:
-                                    too_large = True
-                                    break
-                                digest.update(chunk)
-                                out_fh.write(chunk)
-                    except Exception:
-                        if os.path.exists(tmp_path):
-                            try:
-                                os.remove(tmp_path)
-                            except OSError:
-                                pass
-                        raise
-
-                    if too_large:
-                        if os.path.exists(tmp_path):
-                            try:
-                                os.remove(tmp_path)
-                            except OSError:
-                                pass
-                        warnings.append(
-                            f"Aborted {orig_url}: download exceeded {max_bytes} byte cap."
-                        )
-                        continue
-
-                    if total_bytes == 0:
-                        if os.path.exists(tmp_path):
-                            try:
-                                os.remove(tmp_path)
-                            except OSError:
-                                pass
-                        warnings.append(f"Skipped empty response from {orig_url}")
-                        continue
-
-                    sha_hex = digest.hexdigest()
-                    if sha_hex in existing_digests:
-                        try:
-                            os.remove(tmp_path)
-                        except OSError:
-                            pass
-                        continue
-
-                    final_name, final_abs = _unique_dest_path(dest_dir_abs, candidate_name, sha_hex)
-                    os.replace(tmp_path, final_abs)
-                    existing_digests.add(sha_hex)
-
-                    kind = hint_kind or classify_gem_url(orig_url, final_name)
-                    guessed_mime = (
-                        ctype
-                        if ctype and ctype != "application/octet-stream"
-                        else (mimetypes.guess_type(final_name)[0] or "application/octet-stream")
-                    )
-                    saved_files.append(
-                        {
-                            "filename": final_name,
-                            "original_filename": cd_name or hint_name or final_name,
-                            "abs_path": final_abs,
-                            "size_bytes": total_bytes,
-                            "sha256": sha_hex,
-                            "file_kind": kind,
-                            "mime_type": guessed_mime,
-                            "source_url": orig_url,
-                        }
-                    )
-                finally:
-                    resp.close()
-            except Exception as exc:
-                warnings.append(f"Failed downloading {orig_url}: {type(exc).__name__}: {exc}")
-    finally:
-        session.close()
-
-    return saved_files, warnings
+        return [], []
+    logger.info("Skipped %d GeM annexure link(s) for %s: manual import only.", len(links), dest_dir)
+    return [], [GEM_ANNEXURE_NOTICE]

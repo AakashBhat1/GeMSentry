@@ -2,6 +2,7 @@
 
 import re
 
+from gemsentry.parsing.amounts import parse_amount_with_unit
 from gemsentry.parsing.text import _first_number, _first_yes_no, _window_after
 from gemsentry.textutils import _parse_inr_amount
 
@@ -44,7 +45,25 @@ def parse_emd_required(text_clean):
             return req.group(1).lower()
         if yn:
             return yn
-    return parse_yes_no_field(text_clean, [r'EMD\s+Required'], window=40)
+    gem_yn = parse_yes_no_field(text_clean, [r'EMD\s+Required'], window=40)
+    if gem_yn:
+        return gem_yn
+
+    # Non-GeM NIT / PSU fallback (ISRO, BHEL, HAL, DPSU PDFs)
+    nit_m = re.search(
+        r'(?:Earnest\s+Money(?:\s+Deposit)?(?:\s*\(EMD\))?|Bid\s+Security(?:\s*/\s*EMD)?)'
+        r'\s*[:\-]?\s*([^\n]{1,90})',
+        text_clean or "",
+        re.IGNORECASE,
+    )
+    if nit_m:
+        tail = nit_m.group(1).strip()
+        if re.search(r'\b(?:nil|none|not\s+applicable|not\s+required|n/?a|zero|exempt(?:ed)?)\b', tail, re.I):
+            return "no"
+        amt, _ = parse_amount_with_unit(tail)
+        if amt is not None:
+            return "no" if amt == 0 else "yes"
+    return None
 
 
 def parse_epbg_required(text_clean):
@@ -63,7 +82,23 @@ def parse_epbg_required(text_clean):
         yn = _first_yes_no(block)
         if yn:
             return yn
-    return parse_yes_no_field(text_clean, [r'ePBG\s+Required'], window=40)
+    gem_epbg = parse_yes_no_field(text_clean, [r'ePBG\s+Required'], window=40)
+    if gem_epbg:
+        return gem_epbg
+
+    nit_pbg = re.search(
+        r'(?:Performance\s+(?:Bank\s+Guarantee|Security)|Security\s+Deposit(?:\s*/\s*PBG)?)'
+        r'\s*(?:\([^)]*\))?\s*[:\-]?\s*([^\n]{1,90})',
+        text_clean or "",
+        re.IGNORECASE,
+    )
+    if nit_pbg:
+        tail = nit_pbg.group(1)
+        if re.search(r'\b(?:nil|none|not\s+applicable|not\s+required|n/?a)\b', tail, re.I):
+            return "no"
+        if re.search(r'\d+(?:\.\d+)?\s*%', tail):
+            return "yes"
+    return None
 
 
 def parse_emd_amount(text_clean):
@@ -78,6 +113,20 @@ def parse_emd_amount(text_clean):
         num = _first_number(snip)
         if num:
             return _parse_inr_amount(num)
+    # Non-GeM NIT fallback: unit-aware (Rs. 49,000 / 2.5 Lakh / INR 1,00,000)
+    for rx in (
+        r'Earnest\s+Money(?:\s+Deposit)?(?:\s*\(EMD\))?\s*[:\-]?\s*',
+        r'Bid\s+Security(?:\s*/\s*EMD)?\s*[:\-]?\s*',
+        r'\bEMD\s*(?:\(in\s+(?:Rs\.?|INR)\))?\s*[:\-]\s*',
+    ):
+        m = re.search(rx, text_clean or "", re.IGNORECASE)
+        if m:
+            window = (text_clean or "")[m.end():m.end() + 70]
+            if re.search(r'^\s*(?:nil|none|not\s+applicable|n/?a)\b', window, re.I):
+                return None
+            amt, _ = parse_amount_with_unit(window)
+            if amt is not None and amt > 0:
+                return int(round(amt))
     return None
 
 
@@ -90,12 +139,36 @@ def parse_epbg_percentage(text_clean):
                 return float(num.replace(",", ""))
             except ValueError:
                 return None
+    nit_pct = re.search(
+        r'(?:Performance\s+(?:Bank\s+Guarantee|Security)|Security\s+Deposit(?:\s*/\s*PBG)?)'
+        r'[^\n]{0,70}?(\d{1,2}(?:\.\d+)?)\s*%',
+        text_clean or "",
+        re.IGNORECASE,
+    )
+    if nit_pct:
+        try:
+            val = float(nit_pct.group(1))
+            if 0 < val <= 50:
+                return val
+        except ValueError:
+            return None
     return None
 
 
 def parse_prebid_required(text_clean):
-    return parse_yes_no_field(
+    gem_pb = parse_yes_no_field(
         text_clean,
         [r'Pre-Bid\s+Meeting\s+Required', r'Pre\s*Bid\s+Meeting\s+Required'],
         window=60
     )
+    if gem_pb:
+        return gem_pb
+    nit_pb = re.search(
+        r'Pre[-\s]*Bid\s+(?:Meeting|Conference)\s*[:\-]\s*(Yes|No|Nil|Not\s+Applicable|NA|N/A)\b',
+        text_clean or "",
+        re.IGNORECASE,
+    )
+    if nit_pb:
+        tok = nit_pb.group(1).lower()
+        return "yes" if tok == "yes" else "no"
+    return None

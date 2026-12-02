@@ -51,6 +51,9 @@
             const isAdmin = state.isAdmin();
             const isVendor = state.isVendor();
             const base = this.getBaseTender();
+            if (isVendor && window.CRMVendorPackPanel) {
+                return window.CRMVendorPackPanel.buildVendorSideSections(this, base);
+            }
             const analysis = base.analysis || {};
             const redacted = isVendor && !hasValue(base.est_value_inr) && !hasValue(analysis.score);
             const showResponse = ctx.mode === 'folders' || !isAdmin || Boolean(ctx.crmTender);
@@ -58,6 +61,7 @@
             return [
                 this.buildSideHeader(base, isAdmin),
                 redacted ? null : this.buildConclusion(analysis),
+                (isAdmin && window.CRMVendorPackPanel) ? window.CRMVendorPackPanel.buildAdminPackCard(this, base) : null,
                 this.buildFacts(base, analysis, redacted),
                 redacted ? null : this.buildBreakdown(analysis),
                 showResponse ? this.buildParticipationCard(base, isAdmin) : null,
@@ -204,7 +208,8 @@
         },
 
         buildParticipationCard(base, isAdmin) {
-            if (!this.getActiveCrmTenderId() && !isAdmin) return null;
+            const hasRef = Boolean(this.context && this.context.refCode);
+            if (!this.getActiveCrmTenderId() && !isAdmin && !hasRef) return null;
             let currentDecision = String(base.vendor_decision || 'PENDING').toUpperCase();
             const choices = [
                 { value: 'PENDING', label: '⏳ Pending', cls: 'active-clarify' },

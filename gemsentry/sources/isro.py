@@ -28,6 +28,7 @@ class ISROAdapter(HtmlTableAdapter):
             return None
 
         centre = self.cell_text(cells, CENTRE)
+        doc_link = self.cell_link(cells, ACTIONS)
         return self.normalize_tender(
             tender_id=tender_no,
             title=description,
@@ -35,7 +36,8 @@ class ISROAdapter(HtmlTableAdapter):
             # matching and the dashboard both stay readable.
             buyer_org=f"ISRO - {centre}" if centre else "ISRO",
             closing_date=self.cell_text(cells, CLOSING),
-            url=self.cell_link(cells, ACTIONS) or self.listing_url(),
+            url=doc_link or self.listing_url(),
+            pdf_url=doc_link or "",
             raw_data={
                 "centre": centre,
                 "bid_opening_date": self.cell_text(cells, OPENING),

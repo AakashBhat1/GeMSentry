@@ -2,10 +2,35 @@
 
 import re
 
-from gemsentry.textmatch import first_hit_position, keyword_hit
 from gemsentry.defaults import DEFAULT_SCORING_CONFIG
+from gemsentry.parsing.title_signals import extract_title_signals
 from gemsentry.scoring.dates import _linear_ramp
 from gemsentry.scoring.verdict import build_score_breakdown
+from gemsentry.textmatch import first_hit_position, keyword_hit
+
+# Non-core service verticals whose GeM descriptions routinely mention IT/security
+# words ("CCTV facility", "UAVs/Drones insurance", "upload to server/portal") as
+# incidental parameters while procuring real estate, insurance, or clerical tasks.
+DEFAULT_GLOBAL_EXCLUDE_KEYWORDS = (
+    "commercial properties",
+    "wet lease",
+    "dry lease",
+    "leasing of office",
+    "office space lease",
+    "insurance service",
+    "third-party insurance",
+    "third party insurance",
+    "general insurance",
+    "health insurance",
+    "scanning and digitisation",
+    "scanning and digitization",
+    "photocopying service",
+    "vehicle on rent",
+    "hiring of vehicle",
+    "hiring of cab",
+    "taxi hiring",
+    "bus hiring",
+)
 
 
 def split_bid_items(title, primary_item, item_category):
@@ -30,6 +55,25 @@ def split_bid_items(title, primary_item, item_category):
     return best if len(best) > 1 else []
 
 
+def _is_service_attribute_only_match(title, item_category, all_profile_kws, kw_hit):
+    """True when a semicolon-delimited GeM service string only matched in its
+    trailing attribute parameters (e.g., ``Leasing in of Commercial Properties;
+    ...; CCTV facility``), while the service subject before ``;`` matches zero
+    business-line keywords.
+    """
+    source = str(item_category or title or "").strip()
+    if ";" not in source:
+        return False, ""
+    head = source.split(";", 1)[0].strip()
+    if not head or head.lower().startswith("custom bid"):
+        return False, ""
+    title_head = str(title or "").split(";", 1)[0].strip()
+    combined_head = f"{head} {title_head}".lower()
+    if any(kw_hit(kw, combined_head) for kw in all_profile_kws):
+        return False, ""
+    return True, head[:60]
+
+
 def _apply_omnibus_dilution(best_score, best_line, best_matched, items, fit_cfg,
                             kw_hit):
     """
@@ -43,7 +87,7 @@ def _apply_omnibus_dilution(best_score, best_line, best_matched, items, fit_cfg,
     The signal that separates them from genuine bundles is the **primary item**:
     a real drone bid leads with "UAV FRAME", a bagpipe bid leads with "Bagpipe
     Chanter Reed". So we only dilute when the lead item matches nothing *and*
-    the matching items are a small minority.
+    the matching items are a small minority (or carry only generic weak words).
 
     Returns (score, detail_suffix).
     """
@@ -65,14 +109,23 @@ def _apply_omnibus_dilution(best_score, best_line, best_matched, items, fit_cfg,
         if any(kw_hit(term, it.lower()) for term in matched_terms)
     )
     ratio = hit_items / float(len(items))
+    weak_rel = float(fit_cfg.get("weak_relevance_subscore", 0.5))
+
     if ratio >= min_ratio:
+        # Guard against lab/fluidics bundles ("2 bar Pressure Control, Flow
+        # Sensor with Tubing and Connectors, ..., Software Module") where
+        # repeated generic accessory words ("connectors", "software") clear the
+        # item-count ratio despite zero strong product terms and an unrelated
+        # lead item: cap at weak relevance so they go to Review, not Pursue 100.
+        strong_kws = {k.lower() for k in (best_line.get("strong_keywords") or [])}
+        has_strong = any(term in strong_kws for term in matched_terms)
+        if not has_strong and best_score > weak_rel:
+            return weak_rel, (
+                f" Capped to weak: {len(items)}-item bundle led by "
+                f"'{items[0][:40]}' has only generic accessory matches."
+            )
         return best_score, ""
 
-    # Graded by how thin the evidence is. A 46-item gym bid with one incidental
-    # hit is not "weakly relevant", it is irrelevant — demoting such a bid only
-    # to weak still cleared the fit gate. Bids near the ratio keep a weak score
-    # so a genuine bundle whose subject sits mid-list still surfaces for review.
-    weak_rel = float(fit_cfg.get("weak_relevance_subscore", 0.5))
     if ratio < min_ratio / 2.0:
         diluted = 0.0
     else:
@@ -99,6 +152,7 @@ def compute_fit_score(analysis, signals, eligibility, profile, cfg, card_meta=No
     Returns (fit_score, fit_breakdown, business_line_dict|None).
     """
     card_meta = card_meta or {}
+    analysis = analysis or {}
     fit_cfg = cfg.get("fit") or DEFAULT_SCORING_CONFIG.get("fit", {})
     fit_weights = fit_cfg.get("weights") or DEFAULT_SCORING_CONFIG["fit"]["weights"]
     unknown_sub = float(cfg.get("unknown_subscore", 0.5))
@@ -106,52 +160,65 @@ def compute_fit_score(analysis, signals, eligibility, profile, cfg, card_meta=No
     unknown_buyer = float(fit_cfg.get("unknown_buyer_subscore", 0.4))
     gap_sub = float(fit_cfg.get("turnover_gap_subscore", 0.3))
 
+    is_external_portal = (
+        bool(card_meta.get("source_id"))
+        and card_meta.get("source_id") != "gem"
+    )
+    is_external_card = (
+        analysis.get("analysis_status") in ("card_only", "detail_html")
+        and is_external_portal
+    )
+    card_unknown_sub = (
+        float(fit_cfg.get("external_card_unknown_subscore", 0.7))
+        if is_external_card
+        else unknown_sub
+    )
+
     # --- relevance ---
-    # BE-20: match against bid CONTENT only (title + primary_item + item_category).
-    # Do NOT include card_meta["keyword"] — that is the fuzzy GeM SEARCH TERM and
-    # causes circular false matches (e.g. Manpower bid found under "POWER SUPPLY").
+    # BE-20: match against bid CONTENT only (title + primary_item + item_category + external work_description).
     title = str(card_meta.get("title") or "")
+    work_desc = str(card_meta.get("work_description") or "")
     haystack = " ".join([
         title,
         str(signals.get("primary_item") or ""),
         str(signals.get("item_category") or ""),
+        work_desc,
     ]).lower()
 
-    # The bid's lead item is its actual subject; used to break ties between
-    # business lines that score equally (a CCTV bid listing a UPS and a power
-    # supply must file under AI/IT, not Power Supply — list order is not a
-    # ranking).
     _lead_items = split_bid_items(
         title, signals.get("primary_item"), signals.get("item_category")
     )
     lead_text = (_lead_items[0] if _lead_items
                  else str(signals.get("primary_item") or title)).lower()
 
+    global_excludes = fit_cfg.get("global_exclude_keywords")
+    if global_excludes is None:
+        global_excludes = DEFAULT_GLOBAL_EXCLUDE_KEYWORDS
+    global_veto = [kw for kw in global_excludes if keyword_hit(kw, haystack)]
+
     acronym_len = int(fit_cfg.get("lone_acronym_max_len", 3))
     candidates = []  # (score, lead_match, -first_title_pos, hits, line, matched)
     suppressed = None  # (label, [exclusion terms]) when a keyword match was vetoed
-    cross_line_hits = set()  # distinct keywords matched across all non-vetoed lines
+    cross_line_hits = set()
+    all_profile_kws = set()
+
     for line in profile.get("business_lines") or []:
         kws = line.get("keywords") or []
+        all_profile_kws.update(k.lower() for k in kws if k)
+        all_profile_kws.update(k.lower() for k in (line.get("strong_keywords") or []) if k)
         matched = [kw for kw in kws if keyword_hit(kw, haystack)]
         hits = len(matched)
-        # Negative/exclusion keywords: presence signals a non-fit context
-        # (e.g. "manpower supply for power plant" hitting a product line).
         excludes = line.get("exclude_keywords") or []
         excluded = [kw for kw in excludes if keyword_hit(kw, haystack)]
+        if global_veto:
+            excluded = list(dict.fromkeys([*excluded, *global_veto]))
         if excluded:
             if hits and suppressed is None:
                 suppressed = (line.get("label"), excluded)
-            continue  # vetoed: this line cannot be the relevance match
+            continue
         cross_line_hits.update(kw.lower() for kw in matched)
-        # Strong keywords: unambiguous product terms ("drone", "cctv") count as
-        # a full match even alone — a title saying "drone" IS a drone bid.
         strong_kws = {k.lower() for k in (line.get("strong_keywords") or [])}
         strong_hit = any(kw.lower() in strong_kws for kw in matched)
-        # A lone short acronym is not evidence: "CRM" is Certified Reference
-        # Material on a chemicals bid, "PCB" is polychlorinated biphenyl, "UPS"
-        # is a courier. Unambiguous acronyms are declared strong_keywords
-        # ("uav"), so those are exempt.
         lone_acronym = (
             hits == 1 and not strong_hit
             and len(matched[0].strip()) <= acronym_len
@@ -171,8 +238,6 @@ def compute_fit_score(analysis, signals, eligibility, profile, cfg, card_meta=No
             first_title_pos = min(positions) if positions else len(title) + 1
             candidates.append((s, lead_match, -first_title_pos, hits, line, matched))
 
-    # Rank: score, then whether the line explains the bid's lead item, then
-    # depth of evidence. Ties previously fell to profile order.
     best_score, best_line, best_matched = 0.0, None, []
     if candidates:
         s, _lead, _position, _hits, line, matched = max(
@@ -180,17 +245,28 @@ def compute_fit_score(analysis, signals, eligibility, profile, cfg, card_meta=No
         )
         best_score, best_line, best_matched = s, line, matched
 
-    # Cross-line corroboration: two distinct product keywords are strong
-    # evidence even when they sit in different business lines ("camera drone"
-    # hits Drone and AI/IT once each — the same strength as two hits in one
-    # line). Upgrade the weak single-line match.
     if best_line is not None and 0 < best_score < 1.0 and len(cross_line_hits) >= 2:
         priority = float(best_line.get("priority", 1.0) or 1.0)
         best_score = min(1.0, 1.0 * priority)
         best_matched = sorted(cross_line_hits)
 
-    # Omnibus dilution (BE-30): applied after corroboration so a bundled bid
-    # cannot be rescued by two incidental matches in different business lines.
+    # Guard against GeM semicolon-delimited service strings ("Leasing in of
+    # Commercial Properties; ...; CCTV facility") where only a trailing facility
+    # parameter matched and the actual service head matches nothing.
+    service_attr_note = ""
+    if best_line is not None and best_score > 0:
+        attr_only, svc_head = _is_service_attribute_only_match(
+            title, signals.get("item_category"), all_profile_kws, keyword_hit
+        )
+        if attr_only:
+            best_score = 0.0
+            best_line = None
+            service_attr_note = (
+                f" Ignored trailing service parameter match; service head "
+                f"'{svc_head}' matches no business line."
+            )
+
+    # Omnibus dilution (BE-30)
     bid_items = split_bid_items(
         title, signals.get("primary_item"), signals.get("item_category")
     )
@@ -208,22 +284,43 @@ def compute_fit_score(analysis, signals, eligibility, profile, cfg, card_meta=No
             f"{', '.join(suppressed[1])}."
         )
 
-    # Q2 avoid soft penalty on relevance
     avoid = profile.get("avoid_rules") or {}
+    custom_note = ""
+    if (
+        best_line is not None
+        and best_score > 0
+        and avoid.get("prefer_custom_bids")
+        and (card_meta.get("is_custom_bid") or card_meta.get("is_boq"))
+    ):
+        best_score = min(1.0, best_score + 0.25)
+        custom_note = " [Custom/BOQ RFP]"
+
+    # Rich title signal boost for DefProc / GePNIC / PSU tenders whose title
+    # pairs a business-line term with Indigenisation, R&D Prototype, or Defence
+    # platform context (Airborne, Naval, Avionics, Radar, LRU).
+    if is_external_portal and best_line is not None and 0 < best_score < 1.0:
+        tsig = extract_title_signals(title, work_desc)
+        if tsig.get("has_high_value_defence_intent"):
+            priority = float(best_line.get("priority", 1.0) or 1.0)
+            best_score = min(1.0, max(best_score, 0.85) * priority)
+            tags = [*tsig.get("intent_labels", []), *tsig.get("platform_tags", [])][:3]
+            if tags:
+                custom_note += f" [Title Signals: {', '.join(tags)}]"
+
     if avoid.get("gem_q2_category") and re.search(r'\(Q2\)', haystack, re.IGNORECASE):
         best_score *= 0.7
         if best_score > 0:
-            rel_detail = f"Matched business line with Q2 soft penalty; subscore={best_score:.3f}.{matched_note}"
+            rel_detail = f"Matched business line with Q2 soft penalty; subscore={best_score:.3f}.{matched_note}{custom_note}"
         else:
-            rel_detail = f"No business-line match; Q2 category present.{suppressed_note}"
+            rel_detail = f"No business-line match; Q2 category present.{suppressed_note}{service_attr_note}"
     else:
         if best_line and best_score >= 1.0:
-            rel_detail = f"Strong match: {best_line.get('label')}.{matched_note}"
+            rel_detail = f"Strong match: {best_line.get('label')}.{matched_note}{custom_note}"
         elif best_line and best_score > 0:
-            rel_detail = f"Weak match: {best_line.get('label')}.{matched_note}{dilution_note}"
+            rel_detail = f"Weak match: {best_line.get('label')}.{matched_note}{custom_note}{dilution_note}"
         else:
             rel_detail = (f"No business-line keyword match."
-                          f"{matched_note}{dilution_note}{suppressed_note}")
+                          f"{matched_note}{dilution_note}{suppressed_note}{service_attr_note}")
 
     # --- serviceability ---
     soft_states = [s.lower() for s in (profile.get("serviceability") or {}).get("soft_avoid_states") or []]
@@ -242,13 +339,11 @@ def compute_fit_score(analysis, signals, eligibility, profile, cfg, card_meta=No
     # --- value fit ---
     vp = profile.get("value_preference") or {}
     sweet_min = float(vp.get("sweet_min_inr", 500000))
-    # No max (null / 0) means big tenders are never penalised for size;
-    # whether we can actually bid is the eligibility gate's job, not value fit.
     sweet_max = _optional_positive(vp.get("sweet_max_inr"))
     val = signals.get("est_value_inr")
     if val is None:
-        val_sub = unknown_sub
-        val_detail = f"Est. value unknown; subscore={unknown_sub}."
+        val_sub = card_unknown_sub
+        val_detail = f"Est. value unknown; subscore={card_unknown_sub}."
     elif val >= sweet_min and sweet_max is None:
         val_sub = 1.0
         val_detail = f"Value ₹{val:,} at/above sweet min ₹{int(sweet_min):,} (no upper limit)."
@@ -263,17 +358,41 @@ def compute_fit_score(analysis, signals, eligibility, profile, cfg, card_meta=No
         val_sub = _linear_ramp(val, sweet_max, upper)
         val_detail = f"Value ₹{val:,} above sweet max ₹{int(sweet_max):,}."
 
-    # --- buyer affinity ---
+    # --- buyer affinity (whole-word match so 'HAL' never matches 'HALDWANI') ---
+    _source_buyer_hints = {
+        "isro": "ISRO",
+        "bel": "BEL BHARAT ELECTRONICS",
+        "bhel": "BHEL BHARAT HEAVY ELECTRICALS",
+        "hal_eproc": "HAL HINDUSTAN AERONAUTICS",
+        "ntpc": "NTPC",
+        "mdl": "MDL MAZAGON DOCK",
+        "grse": "GRSE GARDEN REACH",
+        "gsl": "GSL GOA SHIPYARD",
+        "hsl": "HSL HINDUSTAN SHIPYARD",
+        "midhani": "MIDHANI MISHRA DHATU NIGAM",
+        "beml": "BEML",
+        "bdl": "BDL BHARAT DYNAMICS",
+        "railtel": "RAILTEL",
+        "defproc": "DEFENCE",
+    }
     buyer = (signals.get("buyer_org") or signals.get("buyer_dept") or "")
     buyer_u = buyer.upper()
     affinity_map = profile.get("buyer_affinity") or {}
     buy_sub = None
     matched_buyer = None
     for key, score in affinity_map.items():
-        if buyer_u and (key.upper() in buyer_u or buyer_u in key.upper()):
+        if buyer and keyword_hit(key, buyer):
             if buy_sub is None or float(score) > buy_sub:
                 buy_sub = float(score)
                 matched_buyer = key
+    if buy_sub is None:
+        source_hint = _source_buyer_hints.get(str(card_meta.get("source_id") or "").lower(), "")
+        if source_hint:
+            for key, score in affinity_map.items():
+                if keyword_hit(key, source_hint):
+                    if buy_sub is None or float(score) > buy_sub:
+                        buy_sub = float(score)
+                        matched_buyer = key
     if buy_sub is None:
         if not buyer_u:
             buy_sub = unknown_buyer
@@ -293,8 +412,8 @@ def compute_fit_score(analysis, signals, eligibility, profile, cfg, card_meta=No
         elig_sub = gap_sub
         elig_detail = f"Eligibility: turnover_gap; subscore={gap_sub}."
     else:
-        elig_sub = unknown_sub
-        elig_detail = f"Eligibility: unknown; subscore={unknown_sub}."
+        elig_sub = card_unknown_sub
+        elig_detail = f"Eligibility: unknown; subscore={card_unknown_sub}."
 
     criteria = [
         ("relevance", best_score, rel_detail),
@@ -307,11 +426,6 @@ def compute_fit_score(analysis, signals, eligibility, profile, cfg, card_meta=No
 
     business_line = None
     if best_line and best_score > 0:
-        # Report only the keywords this line actually owns. Cross-line
-        # corroboration pools hits from every line to decide the score, so the
-        # raw list could credit Drone / UAV with "software" -- a keyword that
-        # line does not have. That is a misleading audit trail in the UI and in
-        # metadata. Scoring above is deliberately left on the pooled set.
         own_kws = {k.lower() for k in (best_line.get("keywords") or [])}
         owned = [kw for kw in best_matched if kw.lower() in own_kws]
         business_line = {

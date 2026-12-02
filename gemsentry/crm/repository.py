@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS companies (
     google_sheet_id   TEXT NOT NULL DEFAULT '',
     google_sheet_url  TEXT NOT NULL DEFAULT '',
     vendor_sheet_key  TEXT NOT NULL DEFAULT '',
+    auto_business_line TEXT NOT NULL DEFAULT '',
     confidential_mode INTEGER NOT NULL DEFAULT 1,
     auto_sync_master  INTEGER NOT NULL DEFAULT 1,
     is_active         INTEGER NOT NULL DEFAULT 1,
@@ -128,6 +129,55 @@ CREATE TABLE IF NOT EXISTS crm_meta (
     value      TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS vendor_packs (
+    bid_no               TEXT PRIMARY KEY,
+    bid_slug             TEXT NOT NULL,
+    ref_code             TEXT NOT NULL UNIQUE,
+    business_line_id     TEXT NOT NULL DEFAULT '',
+    content_fingerprint  TEXT NOT NULL DEFAULT '',
+    extraction_source    TEXT NOT NULL DEFAULT 'deterministic',
+    extraction_status    TEXT NOT NULL DEFAULT 'ready',
+    extraction_model     TEXT NOT NULL DEFAULT '',
+    summary_brief        TEXT NOT NULL DEFAULT '',
+    scope_items_json     TEXT NOT NULL DEFAULT '[]',
+    technical_specs_json TEXT NOT NULL DEFAULT '[]',
+    atc_terms_json       TEXT NOT NULL DEFAULT '[]',
+    warranty_summary     TEXT NOT NULL DEFAULT '',
+    delivery_summary     TEXT NOT NULL DEFAULT '',
+    admin_warnings_json  TEXT NOT NULL DEFAULT '[]',
+    dell_decision        TEXT NOT NULL DEFAULT '',
+    dell_one_line        TEXT NOT NULL DEFAULT '',
+    dell_review_json     TEXT NOT NULL DEFAULT '{}',
+    dell_synced_at       TEXT NOT NULL DEFAULT '',
+    is_ai_shortlisted    INTEGER NOT NULL DEFAULT 0,
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vendor_packs_ref_code ON vendor_packs(ref_code);
+CREATE INDEX IF NOT EXISTS idx_vendor_packs_bline    ON vendor_packs(business_line_id);
+CREATE INDEX IF NOT EXISTS idx_vendor_packs_short    ON vendor_packs(is_ai_shortlisted);
+
+CREATE TABLE IF NOT EXISTS vendor_pack_files (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    bid_no              TEXT NOT NULL,
+    clean_filename      TEXT NOT NULL,
+    original_filename   TEXT NOT NULL DEFAULT '',
+    rel_path            TEXT NOT NULL,
+    file_kind           TEXT NOT NULL DEFAULT 'annexure',
+    mime_type           TEXT NOT NULL DEFAULT 'application/octet-stream',
+    size_bytes          INTEGER NOT NULL DEFAULT 0,
+    sha256              TEXT NOT NULL DEFAULT '',
+    text_fingerprint    TEXT NOT NULL DEFAULT '',
+    source_url          TEXT NOT NULL DEFAULT '',
+    ai_description      TEXT NOT NULL DEFAULT '',
+    duplicate_count     INTEGER NOT NULL DEFAULT 1,
+    leak_flags_json     TEXT NOT NULL DEFAULT '[]',
+    vendor_visible      INTEGER NOT NULL DEFAULT 1,
+    created_at          TEXT NOT NULL,
+    UNIQUE(bid_no, sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_vpf_bid_no ON vendor_pack_files(bid_no);
 """
 
 COMPANY_DISPLAY_ORDER = {
@@ -211,6 +261,7 @@ DEFAULT_COMPANIES: tuple[dict[str, Any], ...] = (
         "category": "Biometrics & Surveillance",
         "color": "#BFDBFE",
         "vendor_sheet_key": "biometrics",
+        "auto_business_line": "biometrics",
         "confidential_mode": 1,
         "auto_sync_master": 1,
         "subfolders": (
@@ -224,12 +275,13 @@ DEFAULT_COMPANIES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "rajiv_mital",
-        "name": "Rajiv Mittal",
+        "name": "Dylog ITES",
         "type": "vendor",
         "disk_folder": "rajiv mital",
         "category": "Drone / UAV",
         "color": "#FEE2E2",
         "vendor_sheet_key": "drone",
+        "auto_business_line": "drone",
         "confidential_mode": 1,
         "auto_sync_master": 1,
         "subfolders": (
@@ -239,7 +291,7 @@ DEFAULT_COMPANIES: tuple[dict[str, Any], ...] = (
             ("lidar_drones", "LiDAR Drones"),
         ),
         "users": (
-            {"username": "rajiv_mital", "display_name": "Rajiv Mittal", "role": "vendor", "subfolder_scope": ""},
+            {"username": "dylog", "display_name": "Dylog ITES", "role": "vendor", "subfolder_scope": ""},
         ),
     },
     {
@@ -250,6 +302,7 @@ DEFAULT_COMPANIES: tuple[dict[str, Any], ...] = (
         "category": "Power Supply / Electrical",
         "color": "#FEF08A",
         "vendor_sheet_key": "power_supply",
+        "auto_business_line": "power_supply",
         "confidential_mode": 1,
         "auto_sync_master": 1,
         "subfolders": (
@@ -332,6 +385,45 @@ def _decorate_file_row(row_dict: dict[str, Any]) -> dict[str, Any]:
     return row_dict
 
 
+def _decorate_pack_file_row(row_dict: dict[str, Any]) -> dict[str, Any]:
+    pfid = int(row_dict["id"])
+    rel = (row_dict.get("rel_path") or "").replace("\\", "/").lstrip("/")
+    clean_name = row_dict.get("clean_filename") or "document.pdf"
+    try:
+        leak_flags = json.loads(row_dict.get("leak_flags_json") or "[]")
+        if not isinstance(leak_flags, list):
+            leak_flags = []
+    except ValueError:
+        leak_flags = []
+    row_dict["rel_path"] = rel
+    row_dict["filename"] = clean_name
+    row_dict["leak_flags"] = leak_flags
+    row_dict["pack_file_id"] = pfid
+    row_dict["source"] = "vendor_pack"
+    row_dict["inline_url"] = f"/api/crm/pack-files/{pfid}?inline=1"
+    row_dict["download_url"] = f"/api/crm/pack-files/{pfid}"
+    return row_dict
+
+
+def _deserialize_vendor_pack(row_dict: dict[str, Any]) -> dict[str, Any]:
+    out = dict(row_dict)
+    for json_col, out_key, fallback in (
+        ("scope_items_json", "scope_items", []),
+        ("technical_specs_json", "technical_specs", []),
+        ("atc_terms_json", "atc_terms", []),
+        ("admin_warnings_json", "admin_warnings", []),
+        ("dell_review_json", "dell_review", {}),
+    ):
+        raw = out.get(json_col)
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) and raw else fallback
+        except ValueError:
+            parsed = fallback
+        out[out_key] = parsed
+    out["is_ai_shortlisted"] = bool(out.get("is_ai_shortlisted", 0))
+    return out
+
+
 def _sanitize_user_row(row: sqlite3.Row | dict[str, Any], *, include_hash: bool = False) -> dict[str, Any]:
     raw = dict(row)
     pw_hash = raw.pop("password_hash", "") or ""
@@ -378,18 +470,104 @@ class CRMRepository:
         conn.execute("PRAGMA foreign_keys=ON")
         if not existed or abs_path not in self._initialized_paths:
             conn.executescript(SCHEMA)
+            self._ensure_schema_migrations(conn)
             self._initialized_paths.add(abs_path)
             if auto_seed:
                 cnt = conn.execute("SELECT COUNT(*) AS n FROM companies").fetchone()["n"]
                 if cnt == 0:
                     self._seed_defaults_on_conn(conn)
+                else:
+                    self._upgrade_default_dylog_mapping(conn)
         return conn
+
+    def _ensure_schema_migrations(self, conn: sqlite3.Connection) -> None:
+        cols = {
+            r["name"]
+            for r in conn.execute("PRAGMA table_info(companies)").fetchall()
+        }
+        if "auto_business_line" not in cols:
+            with conn:
+                conn.execute(
+                    "ALTER TABLE companies ADD COLUMN auto_business_line TEXT NOT NULL DEFAULT ''"
+                )
+
+    def _upgrade_default_dylog_mapping(self, conn: sqlite3.Connection) -> None:
+        """Idempotently attach auto_business_line defaults and the `dylog` account on existing DBs."""
+        now = _utc_now_iso()
+        with conn:
+            for comp in DEFAULT_COMPANIES:
+                auto_bl = comp.get("auto_business_line", "")
+                if auto_bl:
+                    conn.execute(
+                        """
+                        UPDATE companies
+                        SET auto_business_line = CASE WHEN auto_business_line = '' THEN ? ELSE auto_business_line END
+                        WHERE id = ?
+                        """,
+                        (auto_bl, comp["id"]),
+                    )
+            conn.execute(
+                """
+                UPDATE companies
+                SET name = 'Dylog ITES'
+                WHERE id = 'rajiv_mital' AND name IN ('Rajiv Mittal', 'Dylog ITES (Rajiv Mittal)')
+                """
+            )
+            rm_exists = conn.execute(
+                "SELECT 1 FROM companies WHERE id = 'rajiv_mital'"
+            ).fetchone()
+            if rm_exists:
+                old_rm = conn.execute(
+                    "SELECT id, password_hash FROM users WHERE username = 'rajiv_mital' COLLATE NOCASE"
+                ).fetchone()
+                cur_dy = conn.execute(
+                    "SELECT id, password_hash, display_name FROM users WHERE username = 'dylog' COLLATE NOCASE"
+                ).fetchone()
+                if old_rm and cur_dy:
+                    best_hash = (cur_dy["password_hash"] or "").strip() or (old_rm["password_hash"] or "").strip()
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET password_hash = ?,
+                            display_name = CASE WHEN display_name IN ('Dylog ITES (Rajiv Mittal)', 'Rajiv Mittal', 'rajiv_mital', 'dylog') THEN 'Dylog ITES' ELSE display_name END,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (best_hash, now, int(cur_dy["id"])),
+                    )
+                    conn.execute("UPDATE sessions SET user_id = ? WHERE user_id = ?", (int(cur_dy["id"]), int(old_rm["id"])))
+                    conn.execute("DELETE FROM users WHERE id = ?", (int(old_rm["id"]),))
+                elif old_rm and not cur_dy:
+                    conn.execute(
+                        "UPDATE users SET username = 'dylog', display_name = 'Dylog ITES', updated_at = ? WHERE id = ?",
+                        (now, int(old_rm["id"])),
+                    )
+                elif cur_dy:
+                    conn.execute(
+                        """
+                        UPDATE users
+                        SET display_name = 'Dylog ITES', updated_at = ?
+                        WHERE id = ? AND display_name IN ('Dylog ITES (Rajiv Mittal)', 'Rajiv Mittal')
+                        """,
+                        (now, int(cur_dy["id"])),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO users (
+                            username, display_name, password_hash, role,
+                            company_id, subfolder_scope, is_active, created_at, updated_at
+                        ) VALUES ('dylog', 'Dylog ITES', '', 'vendor', 'rajiv_mital', '', 1, ?, ?)
+                        """,
+                        (now, now),
+                    )
 
     def init_db(self) -> str:
         with self._lock:
             conn = self._connect(auto_seed=False)
             try:
                 conn.executescript(SCHEMA)
+                self._ensure_schema_migrations(conn)
             finally:
                 conn.close()
             return self.db_path
@@ -422,9 +600,9 @@ class CRMRepository:
                     INSERT OR IGNORE INTO companies (
                         id, name, type, disk_folder, category, color,
                         google_sheet_id, google_sheet_url, vendor_sheet_key,
-                        confidential_mode, auto_sync_master, is_active,
+                        auto_business_line, confidential_mode, auto_sync_master, is_active,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                     """,
                     (
                         comp["id"],
@@ -436,6 +614,7 @@ class CRMRepository:
                         sheet_id,
                         sheet_url,
                         vkey,
+                        comp.get("auto_business_line", ""),
                         comp["confidential_mode"],
                         comp["auto_sync_master"],
                         now,
@@ -481,6 +660,8 @@ class CRMRepository:
                             now,
                         ),
                     )
+
+            self._upgrade_default_dylog_mapping(conn)
 
     def seed_defaults(self) -> None:
         """Idempotently seed the 6 default companies, subfolders, and accounts."""
@@ -562,6 +743,11 @@ class CRMRepository:
                     if "vendor_sheet_key" in data
                     else existing.get("vendor_sheet_key", cid if ctype == "vendor" else "")
                 ).strip()
+                auto_bl = str(
+                    data["auto_business_line"]
+                    if "auto_business_line" in data
+                    else existing.get("auto_business_line", "")
+                ).strip()
                 conf = int(
                     bool(data["confidential_mode"])
                     if "confidential_mode" in data
@@ -582,9 +768,9 @@ class CRMRepository:
                         INSERT INTO companies (
                             id, name, type, disk_folder, category, color,
                             google_sheet_id, google_sheet_url, vendor_sheet_key,
-                            confidential_mode, auto_sync_master, is_active,
+                            auto_business_line, confidential_mode, auto_sync_master, is_active,
                             created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(id) DO UPDATE SET
                             name = excluded.name,
                             type = excluded.type,
@@ -594,6 +780,7 @@ class CRMRepository:
                             google_sheet_id = excluded.google_sheet_id,
                             google_sheet_url = excluded.google_sheet_url,
                             vendor_sheet_key = excluded.vendor_sheet_key,
+                            auto_business_line = excluded.auto_business_line,
                             confidential_mode = excluded.confidential_mode,
                             auto_sync_master = excluded.auto_sync_master,
                             is_active = excluded.is_active,
@@ -609,6 +796,7 @@ class CRMRepository:
                             sheet_id,
                             sheet_url,
                             vkey,
+                            auto_bl,
                             conf,
                             auto_sync,
                             is_active,
@@ -1373,58 +1561,94 @@ class CRMRepository:
                 else:
                     pw_hash = str(ex.get("password_hash") or "")
 
-                with conn:
-                    if ex:
-                        conn.execute(
-                            """
-                            UPDATE users
-                            SET username = ?,
-                                display_name = ?,
-                                password_hash = ?,
-                                role = ?,
-                                company_id = ?,
-                                subfolder_scope = ?,
-                                is_active = ?,
-                                updated_at = ?
-                            WHERE id = ?
-                            """,
-                            (
-                                username,
-                                display_name,
-                                pw_hash,
-                                role,
-                                company_id,
-                                subfolder_scope,
-                                is_active,
-                                now,
-                                int(ex["id"]),
-                            ),
-                        )
-                        target_id = int(ex["id"])
-                    else:
-                        cur = conn.execute(
-                            """
-                            INSERT INTO users (
-                                username, display_name, password_hash, role,
-                                company_id, subfolder_scope, is_active, created_at, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                username,
-                                display_name,
-                                pw_hash,
-                                role,
-                                company_id,
-                                subfolder_scope,
-                                is_active,
-                                now,
-                                now,
-                            ),
-                        )
-                        target_id = int(cur.lastrowid)
+                try:
+                    with conn:
+                        if ex:
+                            conflict = conn.execute(
+                                "SELECT id, password_hash FROM users WHERE username = ? COLLATE NOCASE AND id != ?",
+                                (username, int(ex["id"])),
+                            ).fetchone()
+                            if conflict:
+                                if not (conflict["password_hash"] or "").strip():
+                                    conn.execute("DELETE FROM sessions WHERE user_id = ?", (int(conflict["id"]),))
+                                    conn.execute("DELETE FROM users WHERE id = ?", (int(conflict["id"]),))
+                                else:
+                                    raise ValueError(f"Username '{username}' is already in use by another account.")
+                            conn.execute(
+                                """
+                                UPDATE users
+                                SET username = ?,
+                                    display_name = ?,
+                                    password_hash = ?,
+                                    role = ?,
+                                    company_id = ?,
+                                    subfolder_scope = ?,
+                                    is_active = ?,
+                                    updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    username,
+                                    display_name,
+                                    pw_hash,
+                                    role,
+                                    company_id,
+                                    subfolder_scope,
+                                    is_active,
+                                    now,
+                                    int(ex["id"]),
+                                ),
+                            )
+                            target_id = int(ex["id"])
+                        else:
+                            cur = conn.execute(
+                                """
+                                INSERT INTO users (
+                                    username, display_name, password_hash, role,
+                                    company_id, subfolder_scope, is_active, created_at, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    username,
+                                    display_name,
+                                    pw_hash,
+                                    role,
+                                    company_id,
+                                    subfolder_scope,
+                                    is_active,
+                                    now,
+                                    now,
+                                ),
+                            )
+                            target_id = int(cur.lastrowid)
+                except sqlite3.IntegrityError as exc:
+                    raise ValueError(f"Username '{username}' is already taken.") from exc
             finally:
                 conn.close()
         return self.get_user_by_id(target_id)  # type: ignore[return-value]
+
+    def delete_user(self, user_id: int | str) -> bool:
+        s_id = str(user_id or "").strip()
+        if not s_id:
+            return False
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    if s_id.isdigit():
+                        row = conn.execute("SELECT id, username FROM users WHERE id = ?", (int(s_id),)).fetchone()
+                    else:
+                        row = conn.execute("SELECT id, username FROM users WHERE username = ? COLLATE NOCASE", (s_id,)).fetchone()
+                    if not row:
+                        return False
+                    if str(row["username"]).lower() == "etspl":
+                        raise ValueError("Cannot delete the primary administrator account.")
+                    uid = int(row["id"])
+                    conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
+                    conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+                    return True
+            finally:
+                conn.close()
 
     def create_session(self, token_hash: str, user_id: int, expires_at: str) -> dict[str, Any]:
         if not token_hash:
@@ -1539,5 +1763,281 @@ class CRMRepository:
                         """,
                         (key, str(value), now),
                     )
+            finally:
+                conn.close()
+
+    # ------------------------------------------------------------------
+    # Vendor Technical Packs & Deduplicated Pack Files
+    # ------------------------------------------------------------------
+
+    def upsert_vendor_pack(self, data: dict[str, Any]) -> dict[str, Any]:
+        bid_no = str(data.get("bid_no") or "").strip()
+        ref_code = str(data.get("ref_code") or "").strip()
+        if not bid_no or not ref_code:
+            raise ValueError("bid_no and ref_code are required for vendor_packs.")
+
+        now = _utc_now_iso()
+        bid_slug = str(data.get("bid_slug") or safe_bid_slug(bid_no))
+
+        def _json_str(val: Any, fallback: str) -> str:
+            if val is None:
+                return fallback
+            if isinstance(val, str):
+                return val
+            return json.dumps(val, ensure_ascii=False)
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                ex_row = conn.execute(
+                    "SELECT * FROM vendor_packs WHERE bid_no = ?",
+                    (bid_no,),
+                ).fetchone()
+                ex = dict(ex_row) if ex_row else {}
+
+                def _pick(key: str, default: Any = "") -> Any:
+                    if key in data and data[key] is not None:
+                        return data[key]
+                    return ex.get(key, default)
+
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO vendor_packs (
+                            bid_no, bid_slug, ref_code, business_line_id,
+                            content_fingerprint, extraction_source, extraction_status,
+                            extraction_model, summary_brief, scope_items_json,
+                            technical_specs_json, atc_terms_json, warranty_summary,
+                            delivery_summary, admin_warnings_json,
+                            dell_decision, dell_one_line, dell_review_json,
+                            dell_synced_at, is_ai_shortlisted, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(bid_no) DO UPDATE SET
+                            bid_slug = excluded.bid_slug,
+                            business_line_id = CASE WHEN excluded.business_line_id != '' THEN excluded.business_line_id ELSE vendor_packs.business_line_id END,
+                            content_fingerprint = CASE WHEN excluded.content_fingerprint != '' THEN excluded.content_fingerprint ELSE vendor_packs.content_fingerprint END,
+                            extraction_source = excluded.extraction_source,
+                            extraction_status = excluded.extraction_status,
+                            extraction_model = CASE WHEN excluded.extraction_model != '' THEN excluded.extraction_model ELSE vendor_packs.extraction_model END,
+                            summary_brief = CASE WHEN excluded.summary_brief != '' THEN excluded.summary_brief ELSE vendor_packs.summary_brief END,
+                            scope_items_json = excluded.scope_items_json,
+                            technical_specs_json = excluded.technical_specs_json,
+                            atc_terms_json = excluded.atc_terms_json,
+                            warranty_summary = CASE WHEN excluded.warranty_summary != '' THEN excluded.warranty_summary ELSE vendor_packs.warranty_summary END,
+                            delivery_summary = CASE WHEN excluded.delivery_summary != '' THEN excluded.delivery_summary ELSE vendor_packs.delivery_summary END,
+                            admin_warnings_json = excluded.admin_warnings_json,
+                            dell_decision = CASE WHEN excluded.dell_decision != '' THEN excluded.dell_decision ELSE vendor_packs.dell_decision END,
+                            dell_one_line = CASE WHEN excluded.dell_one_line != '' THEN excluded.dell_one_line ELSE vendor_packs.dell_one_line END,
+                            dell_review_json = CASE WHEN excluded.dell_review_json != '{}' THEN excluded.dell_review_json ELSE vendor_packs.dell_review_json END,
+                            dell_synced_at = CASE WHEN excluded.dell_synced_at != '' THEN excluded.dell_synced_at ELSE vendor_packs.dell_synced_at END,
+                            is_ai_shortlisted = excluded.is_ai_shortlisted,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            bid_no,
+                            bid_slug,
+                            ex.get("ref_code") or ref_code,
+                            str(_pick("business_line_id", "")),
+                            str(_pick("content_fingerprint", "")),
+                            str(_pick("extraction_source", "deterministic")),
+                            str(_pick("extraction_status", "ready")),
+                            str(_pick("extraction_model", "")),
+                            str(_pick("summary_brief", "")),
+                            _json_str(_pick("scope_items_json", "[]"), "[]"),
+                            _json_str(_pick("technical_specs_json", "[]"), "[]"),
+                            _json_str(_pick("atc_terms_json", "[]"), "[]"),
+                            str(_pick("warranty_summary", "")),
+                            str(_pick("delivery_summary", "")),
+                            _json_str(_pick("admin_warnings_json", "[]"), "[]"),
+                            str(_pick("dell_decision", "")),
+                            str(_pick("dell_one_line", "")),
+                            _json_str(_pick("dell_review_json", "{}"), "{}"),
+                            str(_pick("dell_synced_at", "")),
+                            int(bool(_pick("is_ai_shortlisted", 0))),
+                            ex.get("created_at") or now,
+                            now,
+                        ),
+                    )
+                    row = conn.execute(
+                        "SELECT * FROM vendor_packs WHERE bid_no = ?",
+                        (bid_no,),
+                    ).fetchone()
+                return _deserialize_vendor_pack(dict(row))
+            finally:
+                conn.close()
+
+    def get_vendor_pack(self, bid_no: str) -> dict[str, Any] | None:
+        if not bid_no:
+            return None
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM vendor_packs WHERE LOWER(bid_no) = LOWER(?)",
+                (bid_no.strip(),),
+            ).fetchone()
+            return _deserialize_vendor_pack(dict(row)) if row else None
+        finally:
+            conn.close()
+
+    def get_vendor_pack_by_ref(self, ref_code: str) -> dict[str, Any] | None:
+        if not ref_code:
+            return None
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM vendor_packs WHERE UPPER(ref_code) = UPPER(?)",
+                (ref_code.strip(),),
+            ).fetchone()
+            return _deserialize_vendor_pack(dict(row)) if row else None
+        finally:
+            conn.close()
+
+    def list_vendor_packs_map(self, bid_nos: list[str] | None = None) -> dict[str, dict[str, Any]]:
+        conn = self._connect()
+        try:
+            if bid_nos is not None:
+                if not bid_nos:
+                    return {}
+                placeholders = ",".join("?" for _ in bid_nos)
+                rows = conn.execute(
+                    f"SELECT * FROM vendor_packs WHERE bid_no IN ({placeholders})",
+                    [str(b) for b in bid_nos],
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM vendor_packs").fetchall()
+            return {r["bid_no"]: _deserialize_vendor_pack(dict(r)) for r in rows}
+        finally:
+            conn.close()
+
+    def upsert_vendor_pack_file(self, data: dict[str, Any]) -> dict[str, Any]:
+        bid_no = str(data.get("bid_no") or "").strip()
+        sha256 = str(data.get("sha256") or "").strip()
+        clean_filename = str(data.get("clean_filename") or "").strip()
+        rel_path = str(data.get("rel_path") or "").replace("\\", "/").lstrip("/")
+        if not bid_no or not sha256 or not clean_filename or not rel_path:
+            raise ValueError("bid_no, sha256, clean_filename, and rel_path are required.")
+
+        file_kind = str(data.get("file_kind") or "annexure").strip().lower()
+        if file_kind == "rfp":
+            raise ValueError("Main RFP PDF cannot be stored as a vendor_pack_file.")
+
+        leak_json = data.get("leak_flags_json", "[]")
+        if not isinstance(leak_json, str):
+            leak_json = json.dumps(leak_json, ensure_ascii=False)
+        now = _utc_now_iso()
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO vendor_pack_files (
+                            bid_no, clean_filename, original_filename, rel_path,
+                            file_kind, mime_type, size_bytes, sha256, text_fingerprint,
+                            source_url, ai_description, duplicate_count, leak_flags_json,
+                            vendor_visible, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(bid_no, sha256) DO UPDATE SET
+                            clean_filename = excluded.clean_filename,
+                            rel_path = excluded.rel_path,
+                            file_kind = excluded.file_kind,
+                            mime_type = excluded.mime_type,
+                            size_bytes = excluded.size_bytes,
+                            text_fingerprint = excluded.text_fingerprint,
+                            ai_description = CASE WHEN excluded.ai_description != '' THEN excluded.ai_description ELSE vendor_pack_files.ai_description END,
+                            duplicate_count = MAX(vendor_pack_files.duplicate_count, excluded.duplicate_count),
+                            leak_flags_json = excluded.leak_flags_json,
+                            vendor_visible = excluded.vendor_visible
+                        """,
+                        (
+                            bid_no,
+                            clean_filename,
+                            str(data.get("original_filename") or clean_filename),
+                            rel_path,
+                            file_kind,
+                            str(data.get("mime_type") or "application/octet-stream"),
+                            int(data.get("size_bytes") or 0),
+                            sha256,
+                            str(data.get("text_fingerprint") or ""),
+                            str(data.get("source_url") or ""),
+                            str(data.get("ai_description") or ""),
+                            max(1, int(data.get("duplicate_count") or 1)),
+                            leak_json,
+                            int(bool(data.get("vendor_visible", 1))),
+                            now,
+                        ),
+                    )
+                    row = conn.execute(
+                        "SELECT * FROM vendor_pack_files WHERE bid_no = ? AND sha256 = ?",
+                        (bid_no, sha256),
+                    ).fetchone()
+                return _decorate_pack_file_row(dict(row))
+            finally:
+                conn.close()
+
+    def list_vendor_pack_files(
+        self, bid_no: str, *, vendor_only: bool = False
+    ) -> list[dict[str, Any]]:
+        if not bid_no:
+            return []
+        conn = self._connect()
+        try:
+            sql = "SELECT * FROM vendor_pack_files WHERE LOWER(bid_no) = LOWER(?)"
+            if vendor_only:
+                sql += " AND vendor_visible = 1 AND file_kind != 'rfp'"
+            rows = conn.execute(sql, (bid_no.strip(),)).fetchall()
+            items = [_decorate_pack_file_row(dict(r)) for r in rows]
+            items.sort(key=lambda x: (FILE_KIND_ORDER.get(x["file_kind"], 99), x["clean_filename"].lower()))
+            return items
+        finally:
+            conn.close()
+
+    def list_vendor_pack_files_counts_map(self, *, vendor_only: bool = True) -> dict[str, dict[str, int]]:
+        conn = self._connect()
+        try:
+            where = "WHERE vendor_visible = 1 AND file_kind != 'rfp'" if vendor_only else ""
+            rows = conn.execute(
+                f"SELECT bid_no, file_kind, COUNT(*) AS cnt FROM vendor_pack_files {where} GROUP BY bid_no, file_kind"
+            ).fetchall()
+            out: dict[str, dict[str, int]] = {}
+            for r in rows:
+                entry = out.setdefault(r["bid_no"], {"total": 0})
+                cnt = int(r["cnt"])
+                entry[r["file_kind"]] = cnt
+                entry["total"] += cnt
+            return out
+        finally:
+            conn.close()
+
+    def get_vendor_pack_file(self, pack_file_id: int) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM vendor_pack_files WHERE id = ?",
+                (int(pack_file_id),),
+            ).fetchone()
+            return _decorate_pack_file_row(dict(row)) if row else None
+        finally:
+            conn.close()
+
+    def set_vendor_pack_file_visibility(
+        self, pack_file_id: int, vendor_visible: bool
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:
+                    cur = conn.execute(
+                        "UPDATE vendor_pack_files SET vendor_visible = ? WHERE id = ?",
+                        (1 if vendor_visible else 0, int(pack_file_id)),
+                    )
+                    if cur.rowcount == 0:
+                        return None
+                    row = conn.execute(
+                        "SELECT * FROM vendor_pack_files WHERE id = ?",
+                        (int(pack_file_id),),
+                    ).fetchone()
+                return _decorate_pack_file_row(dict(row)) if row else None
             finally:
                 conn.close()

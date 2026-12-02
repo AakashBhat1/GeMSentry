@@ -8,6 +8,7 @@ would be circular.
 import datetime
 import gzip
 import hmac
+import json
 import logging
 import os
 import threading
@@ -18,12 +19,14 @@ from flask import g, jsonify, request
 import logging_setup
 import paths
 import scraper
-from gemsentry import tender_view
+from gemsentry import gem_import, tender_view
+from gemsentry.atomicio import atomic_write_text
 from gemsentry.crm.auth_service import crm_auth_service
 from gemsentry.google_webhook import is_apps_script_url  # noqa: F401 (stable re-export)
 from gemsentry.live_excel import live_excel_manager
 from gemsentry.search import expand_keywords
 from gemsentry.sources import SourceRegistry
+from gemsentry.sources.gem.policy import GEM_MANUAL_IMPORT_NOTICE
 
 logger = logging.getLogger("gemsentry")
 
@@ -142,9 +145,12 @@ def enforce_auth():
         token = request.cookies.get("gemsentry_token")
 
     if token:
-        user = crm_auth_service.resolve_session(token)
-        if user is not None:
-            g.current_user = user
+        try:
+            user = crm_auth_service.resolve_session(token)
+            if user is not None:
+                g.current_user = user
+        except Exception as exc:
+            logger.debug("CRM session lookup unavailable, falling back to static token check: %s", exc)
 
     if g.current_user is None and is_auth_enabled(cfg) and check_auth(token, cfg):
         g.current_user = dict(ADMIN_DEFAULT_USER)
@@ -191,6 +197,99 @@ scrape_status = {
 }
 
 
+_PERSISTED_STATUS_KEYS = (
+    "status",
+    "job",
+    "outcome",
+    "error",
+    "warnings",
+    "current_keyword",
+    "new_count",
+    "start_time",
+    "log_session_path",
+)
+
+
+def _status_file_path(status_path: str | None = None) -> str:
+    if status_path:
+        return status_path
+    return getattr(
+        paths,
+        "LAST_SCRAPE_STATUS_PATH",
+        os.path.join(paths.DATA_DIR, "last_scrape_status.json"),
+    )
+
+
+def _persist_scrape_status(snapshot: dict, status_path: str | None = None) -> None:
+    target = _status_file_path(status_path)
+    payload = {key: snapshot.get(key) for key in _PERSISTED_STATUS_KEYS}
+    payload["warnings"] = list(payload.get("warnings") or [])
+    try:
+        atomic_write_text(target, json.dumps(payload, indent=2) + "\n")
+    except OSError as exc:
+        logger.warning("Could not persist scrape status to %s: %s", target, exc)
+
+
+def load_persisted_scrape_status(status_path: str | None = None) -> dict:
+    """Load ``data/last_scrape_status.json`` into ``scrape_status`` on startup.
+
+    Any stale ``running`` state left behind by an unclean process exit or OS
+    reboot is healed to ``idle`` + ``failed`` so callers know the run was
+    interrupted and new scrapes are not deadlocked.
+    """
+    target = _status_file_path(status_path)
+    if not os.path.isfile(target):
+        return dict(scrape_status)
+    try:
+        with open(target, encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if not isinstance(loaded, dict):
+            return dict(scrape_status)
+    except (OSError, ValueError) as exc:
+        logger.warning("Ignoring unreadable persisted scrape status (%s): %s", target, exc)
+        return dict(scrape_status)
+
+    was_running = loaded.get("status") == JOB_RUNNING
+    raw_warnings = loaded.get("warnings")
+    warnings_list = [str(w) for w in raw_warnings] if isinstance(raw_warnings, list) else []
+
+    try:
+        new_count = max(0, int(loaded.get("new_count") or 0))
+    except (TypeError, ValueError):
+        new_count = 0
+
+    outcome = loaded.get("outcome")
+    if outcome not in (OUTCOME_SUCCEEDED, OUTCOME_PARTIAL, OUTCOME_FAILED, None):
+        outcome = None
+    error = str(loaded["error"]) if loaded.get("error") else None
+
+    if was_running:
+        outcome = OUTCOME_FAILED
+        error = "Server restarted while job was running"
+
+    restored = {
+        "status": JOB_IDLE,
+        "job": loaded.get("job") if isinstance(loaded.get("job"), str) else None,
+        "outcome": outcome,
+        "error": error,
+        "warnings": warnings_list,
+        "current_keyword": "",
+        "new_count": new_count,
+        "start_time": loaded.get("start_time") if isinstance(loaded.get("start_time"), str) else None,
+        "log_session_path": (
+            loaded.get("log_session_path")
+            if isinstance(loaded.get("log_session_path"), str)
+            else None
+        ),
+    }
+    with status_lock:
+        scrape_status.update(restored)
+        snapshot = dict(scrape_status)
+    if was_running:
+        _persist_scrape_status(snapshot, status_path=target)
+    return snapshot
+
+
 def begin_job(job):
     """Mark ``job`` as started, clearing the previous run's outcome.
 
@@ -203,23 +302,31 @@ def begin_job(job):
         "outcome": None,
         "error": None,
         "warnings": [],
+        "current_keyword": "",
         "new_count": 0,
         "start_time": datetime.datetime.now().isoformat(),
         "log_session_path": None,
     })
     logging_setup.clear_log_buffer()
+    _persist_scrape_status(dict(scrape_status))
 
 
 def finish_job(outcome, error=None, warnings=None):
-    """Record how a background job ended and release the running flag."""
+    """Record how a background job ended, persist to disk, and release the running flag."""
     with status_lock:
         scrape_status["status"] = JOB_IDLE
         scrape_status["outcome"] = outcome
         scrape_status["error"] = error
         scrape_status["warnings"] = list(warnings or [])
+        scrape_status["current_keyword"] = ""
         sess = logging_setup.get_session_path()
         if sess:
             scrape_status["log_session_path"] = paths.repo_relative(sess)
+        snapshot = dict(scrape_status)
+    _persist_scrape_status(snapshot)
+
+
+load_persisted_scrape_status()
 
 # Bounded live buffer (also mirrored via logging_setup.log_buffer)
 LOG_BUFFER_MAX = logging_setup.LOG_BUFFER_MAX
@@ -310,36 +417,24 @@ def add_log(message):
     logger.info("%s", message)
 
 
-def run_scraper_thread(keywords, max_pages, sort_order, target_count=None, min_days_left=None, max_days_left=None):
-    global scrape_status
+def run_scraper_thread(keywords, max_pages):
+    """Refresh stored tenders, then query the non-GeM portals.
+
+    GeM is manual-import only (``gemsentry.sources.gem.policy``); new GeM bids
+    come from ``run_gem_import_thread``.
+    """
     warnings = []
     try:
-        if target_count:
-            add_log(f"Starting background scrape for {len(keywords)} keyword(s) with target goal: {target_count} tenders per keyword in [{min_days_left}-{max_days_left}] days window...")
-        elif min_days_left is not None:
-            add_log(f"Starting background scrape for {len(keywords)} keyword(s) sorted by '{sort_order}' (filtering tenders closing in < {min_days_left} days)...")
-        else:
-            add_log(f"Starting background scrape for {len(keywords)} keyword(s) sorted by '{sort_order}'...")
+        add_log(f"Starting background run for {len(keywords)} keyword(s) across the non-GeM portals...")
+        add_log(GEM_MANUAL_IMPORT_NOTICE)
 
-        # Scraper logs via logger; BufferHandler fills live buffer.
-        # Optional callback reserved for future UI hooks (no re-log).
         def scraper_log_callback(msg):
             pass
 
-        tenders_list, new_count = scraper.scrape(
-            selected_keywords=keywords,
-            max_pages=max_pages,
-            sort_order=sort_order,
-            log_callback=scraper_log_callback,
-            target_count=target_count,
-            min_days_left=min_days_left,
-            max_days_left=max_days_left,
-            warnings=warnings,
-        )
+        _stored, new_count = scraper.scrape(log_callback=scraper_log_callback)
 
-        # Fan out to the non-GeM portals (DefProc, BEL, CPPP, NTPC, states...).
-        # A portal being down is a partial result, not a failed scrape: the GeM
-        # half already landed, and the user needs to know which half is missing.
+        # A portal being down is a partial result, not a failed run: the user
+        # needs to know which part is missing.
         try:
             source_registry.reload_sources()
             runnable = source_registry.runnable_adapters()
@@ -351,7 +446,7 @@ def run_scraper_thread(keywords, max_pages, sort_order, target_count=None, min_d
                 )
                 if extra_tenders:
                     add_log(f"Multi-source portals returned {len(extra_tenders)} unique tenders.")
-                    new_count += scraper.ingest_external_tenders(extra_tenders)
+                    new_count += scraper.ingest_external_tenders(extra_tenders, fetch_pdfs=True)
         except Exception as ms_err:
             add_log(f"Multi-source fetch error: {ms_err}")
             warnings.append(f"External portal search did not complete: {ms_err}")
@@ -364,65 +459,50 @@ def run_scraper_thread(keywords, max_pages, sort_order, target_count=None, min_d
                 scrape_status["log_session_path"] = paths.repo_relative(sess)
             scrape_status["new_count"] = new_count
 
-        add_log(f"Scraping completed. Discovered {new_count} total new tenders across all portals.")
-        try:
-            live_excel_manager.on_scrape_completed()
-            add_log("Live Excel session started after scrape (10-minute curation window open).")
-        except Exception as le_err:
-            logger.warning("Could not initiate live excel session after scrape: %s", le_err)
-            warnings.append(f"Live Excel curation session did not start: {le_err}")
-
-        finish_job(
-            OUTCOME_PARTIAL if warnings else OUTCOME_SUCCEEDED,
-            warnings=warnings,
-        )
+        add_log(f"Run completed. Discovered {new_count} new tender(s) from the non-GeM portals.")
+        _start_live_excel_session(warnings)
+        finish_job(OUTCOME_PARTIAL if warnings else OUTCOME_SUCCEEDED, warnings=warnings)
     except Exception as e:
         add_log(f"Scraping thread crashed: {e}")
         logger.exception("Background scrape failed")
         finish_job(OUTCOME_FAILED, error=str(e), warnings=warnings)
 
 
-def run_scraper_id_thread(bid_id):
-    global scrape_status
+def _start_live_excel_session(warnings):
     try:
-        add_log(f"Starting background single bid acquisition for ID: '{bid_id}'...")
+        live_excel_manager.on_scrape_completed()
+        add_log("Live Excel session started (10-minute curation window open).")
+    except Exception as le_err:
+        logger.warning("Could not initiate live excel session: %s", le_err)
+        warnings.append(f"Live Excel curation session did not start: {le_err}")
 
-        def scraper_log_callback(msg):
-            pass
 
-        tender = scraper.scrape_single_bid(
-            bid_id=bid_id,
-            log_callback=scraper_log_callback,
-        )
+def run_gem_import_thread(pdfs, skipped):
+    """Import GeM bid PDFs the user downloaded (already validated by the route)."""
+    try:
+        add_log(f"Importing {len(pdfs)} GeM PDF(s)...")
+        report = gem_import.import_gem_pdfs(pdfs, skipped=skipped)
+        imported = len(report.new_bids) + len(report.updated_bids)
+        with status_lock:
+            scrape_status["new_count"] = len(report.new_bids)
+        for line in report.summary().splitlines():
+            add_log(line)
 
-        if tender:
-            add_log(f"Acquisition completed. Tender {tender['bid_no']} successfully imported.")
-            with status_lock:
-                scrape_status["new_count"] = 1
-            warnings = []
-            try:
-                live_excel_manager.on_scrape_completed()
-            except Exception as le_err:
-                logger.warning("Could not initiate live excel session: %s", le_err)
-                warnings.append(f"Live Excel curation session did not start: {le_err}")
-            finish_job(
-                OUTCOME_PARTIAL if warnings else OUTCOME_SUCCEEDED,
-                warnings=warnings,
-            )
-        else:
-            # Nothing was imported. The job did not crash, but calling that a
-            # success is exactly the lie this outcome field exists to prevent.
-            add_log(f"Acquisition failed. No tender was imported for ID: '{bid_id}'.")
-            with status_lock:
-                scrape_status["new_count"] = 0
+        warnings = [f"Skipped {name}: {reason}" for name, reason in report.skipped]
+        if imported == 0:
             finish_job(
                 OUTCOME_FAILED,
-                error=f"No tender on GeM matched the ID '{bid_id}'.",
+                error="No GeM bid document was found in the upload.",
+                warnings=warnings,
             )
+            return
+        _start_live_excel_session(warnings)
+        finish_job(OUTCOME_PARTIAL if warnings else OUTCOME_SUCCEEDED, warnings=warnings)
     except Exception as e:
-        add_log(f"Single bid scraping thread crashed: {e}")
-        logger.exception("Single bid acquisition failed")
+        add_log(f"GeM import crashed: {e}")
+        logger.exception("GeM import failed")
         finish_job(OUTCOME_FAILED, error=str(e))
+
 
 def _metadata_path():
     return os.path.join(scraper.workspace_paths()[0], "metadata.json")

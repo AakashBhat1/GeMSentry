@@ -124,6 +124,18 @@
             <button type="button" class="crm-mode-tab active" id="crmModeTabInbox" onclick="switchCrmMode('inbox')">
                 <span>📥 Discovery Inbox</span>
             </button>
+            <button type="button" class="crm-mode-tab" id="crmModeTabShortlist" onclick="switchCrmMode('shortlist')" title="Company-shortlisted tenders across DefProc, HAL, BEL, ISRO, BHEL &amp; GePNIC portals">
+                <span>🛰️ Portal Shortlist</span>
+                <span class="crm-tab-badge" id="crmShortlistCountBadge">0</span>
+            </button>
+            <button type="button" class="crm-mode-tab" id="crmModeTabVendorSelected" onclick="switchCrmMode('vendor_selected')" style="display: none;">
+                <span id="crmVendorSelectedLabel">⭐ Selected Tenders</span>
+                <span class="crm-tab-badge" id="crmVendorSelectedBadge">0</span>
+            </button>
+            <button type="button" class="crm-mode-tab" id="crmModeTabVendorScraped" onclick="switchCrmMode('vendor_scraped')" style="display: none;">
+                <span>📡 All Scraped Tenders</span>
+                <span class="crm-tab-badge" id="crmVendorScrapedBadge">0</span>
+            </button>
             <button type="button" class="crm-mode-tab" id="crmModeTabFolders" onclick="switchCrmMode('folders')">
                 <span>🗂️ Companies &amp; Folders</span>
                 <span class="crm-tab-badge" id="crmFoldersCountBadge">0</span>
@@ -433,6 +445,12 @@
         </main>
     </div>
 
+    <!-- Dedicated External & Defence Portal Shortlist Workspace -->
+    <section id="crmShortlistWorkspace" class="crm-workspace-section" style="display: none;"></section>
+
+    <!-- Two-Window Confidential Vendor Portal Workspace -->
+    <section id="crmVendorPortalWorkspace" class="crm-workspace-section" style="display: none;"></section>
+
     <!-- CRM Companies & Folders Explorer Workspace -->
     <section id="crmFoldersWorkspace" class="crm-workspace-section" style="display: none;"></section>
 
@@ -443,7 +461,7 @@
     <div id="scraperModal" class="modal">
         <div class="modal-content">
             <div class="modal-header">
-                <h3 class="modal-title">GeM Scraper Control Center</h3>
+                <h3 class="modal-title">Tender Sources: Portals &amp; GeM Import</h3>
                 <button class="close-btn" onclick="closeScraperModal()">&times;</button>
             </div>
 
@@ -503,13 +521,17 @@
                 </label>
             </div>
 
-            <!-- Specific Bid Acquisition Section -->
+            <!-- GeM manual import: GeM blocks automated access, so GeM bids
+                 arrive as PDFs downloaded in the user's own browser. -->
             <div class="specific-bid-box">
-                <span class="filter-title" style="margin-bottom: 0;">Acquire Specific Bid by ID / Number</span>
+                <span class="filter-title" style="margin-bottom: 0;">Import GeM PDFs</span>
+                <p id="gemImportNotice" style="margin: 0; font-size: 0.78rem; color: var(--text-secondary);">
+                    GeM is manual-import only. Download the bid PDFs from GeM in your browser and import them here (ZIP or single PDF).
+                </p>
                 <div style="display: flex; gap: 0.75rem; width: 100%;">
-                    <input type="text" id="manualBidId" placeholder="e.g., 7610938 or GEM/2026/B/7610938" style="background: var(--input-bg); border: 1px solid var(--border-color); color: var(--text-primary); padding: 0.55rem 0.75rem; border-radius: 6px; font-size: 0.85rem; outline: none; flex-grow: 1;">
-                    <button class="btn btn-primary" onclick="triggerManualAcquisition()" style="padding: 0.55rem 1.25rem; font-size: 0.85rem; border-radius: 6px; white-space: nowrap;">
-                        Acquire Bid
+                    <input type="file" id="gemImportFile" accept=".zip,.pdf,application/zip,application/pdf" style="background: var(--input-bg); border: 1px solid var(--border-color); color: var(--text-primary); padding: 0.45rem 0.75rem; border-radius: 6px; font-size: 0.85rem; flex-grow: 1;">
+                    <button class="btn btn-primary" id="gemImportBtn" onclick="triggerGemImport()" style="padding: 0.55rem 1.25rem; font-size: 0.85rem; border-radius: 6px; white-space: nowrap;">
+                        Import
                     </button>
                 </div>
             </div>
@@ -518,22 +540,13 @@
             <div class="scraper-controls-bar">
                 <div class="scraper-params-group">
                     <div class="param-field">
-                        <label>Page Limit</label>
+                        <label>Portal Page Limit</label>
                         <select id="modalPageLimit">
                             <option value="auto" selected>Auto: continue through results</option>
                             <option value="2">2 pages per query (quick scan)</option>
                             <option value="5">5 pages per query</option>
                             <option value="30">30 pages per query</option>
                             <option value="100">100 pages per query</option>
-                        </select>
-                    </div>
-                    <div class="param-field">
-                        <label>GeM Sorting</label>
-                        <select id="modalSortOrder">
-                            <option value="Bid-End-Date-Latest">Bid End Date: Latest First</option>
-                            <option value="Bid-End-Date-Oldest">Bid End Date: Oldest First</option>
-                            <option value="Bid-Start-Date-Latest" selected>Bid Start Date: Latest First</option>
-                            <option value="Bid-Start-Date-Oldest">Bid Start Date: Oldest First</option>
                         </select>
                     </div>
                     <div class="param-field param-field-small">
@@ -930,7 +943,7 @@
                         </svg>
                     </div>
                     <h3 class="modal-title" style="font-size: 1.2rem;">GeMSentry Portal Sign-In</h3>
-                    <p style="font-size: 0.8rem; color: var(--text-secondary); margin-top: -0.25rem;">Sign in with your team or vendor account, or unlock with the master access key.</p>
+                    <p style="font-size: 0.8rem; color: var(--text-secondary); margin-top: -0.25rem;">Sign in with your assigned portal credentials.</p>
                 </div>
                 <button class="close-btn" id="authCloseBtn" onclick="closeAuthModal()" style="position: absolute; right: 0; top: 0; display: none;">&times;</button>
             </div>
@@ -938,10 +951,10 @@
             <!-- 2-Tab Sign-In Switcher -->
             <div class="auth-tabs-bar" role="tablist">
                 <button type="button" class="auth-tab-btn active" id="authTabCredentials" onclick="switchAuthTab('credentials')" role="tab">
-                    👥 Team / Vendor Sign-In
+                    Account Sign-In
                 </button>
                 <button type="button" class="auth-tab-btn" id="authTabToken" onclick="switchAuthTab('token')" role="tab">
-                    🔑 Master Access Key
+                    Administrator Key
                 </button>
             </div>
 
@@ -952,12 +965,12 @@
                 <div id="authPanelCredentials" style="display: flex; flex-direction: column; gap: 0.8rem; text-align: left;">
                     <div>
                         <label for="authUsernameInput" style="font-size: 0.75rem; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.05em; display: block; margin-bottom: 0.35rem;">Username</label>
-                        <input type="text" id="authUsernameInput" autocomplete="username" placeholder="e.g. etspl, hanmars, rajiv_mital, rajiv_tyagi, watchdogs" style="width: 100%; padding: 0.7rem 0.95rem; background: var(--input-bg); border: 1px solid var(--border-strong); border-radius: 8px; color: var(--text-primary); font-size: 0.92rem; outline: none;">
+                        <input type="text" id="authUsernameInput" autocomplete="username" placeholder="Enter your username" style="width: 100%; padding: 0.7rem 0.95rem; background: var(--input-bg); border: 1px solid var(--border-strong); border-radius: 8px; color: var(--text-primary); font-size: 0.92rem; outline: none;">
                     </div>
                     <div>
                         <label for="authPasswordInput" style="font-size: 0.75rem; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.05em; display: block; margin-bottom: 0.35rem;">Password</label>
                         <div class="password-input-wrap">
-                            <input type="password" id="authPasswordInput" autocomplete="current-password" placeholder="Enter your password..." style="width: 100%; padding: 0.7rem 0.95rem; background: var(--input-bg); border: 1px solid var(--border-strong); border-radius: 8px; color: var(--text-primary); font-size: 0.92rem; outline: none;">
+                            <input type="password" id="authPasswordInput" autocomplete="current-password" placeholder="Enter your password" style="width: 100%; padding: 0.7rem 0.95rem; background: var(--input-bg); border: 1px solid var(--border-strong); border-radius: 8px; color: var(--text-primary); font-size: 0.92rem; outline: none;">
                             <button type="button" class="password-eye-btn" id="authPasswordToggleBtn" onclick="toggleAuthPasswordVisibility('authPasswordInput', 'authPasswordToggleBtn')" aria-label="Show password">👁️ Show</button>
                         </div>
                     </div>
@@ -966,9 +979,9 @@
                 <!-- Tab 2: Master Access Key -->
                 <div id="authPanelToken" style="display: none; flex-direction: column; gap: 0.8rem; text-align: left;">
                     <div>
-                        <label for="authTokenInput" style="font-size: 0.75rem; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.05em; display: block; margin-bottom: 0.35rem;">Master Access Key</label>
+                        <label for="authTokenInput" style="font-size: 0.75rem; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.05em; display: block; margin-bottom: 0.35rem;">Administrator Key</label>
                         <div class="password-input-wrap">
-                            <input type="password" id="authTokenInput" autocomplete="off" placeholder="Enter company master access token..." style="width: 100%; padding: 0.7rem 0.95rem; background: var(--input-bg); border: 1px solid var(--border-strong); border-radius: 8px; color: var(--text-primary); font-size: 0.92rem; outline: none;">
+                            <input type="password" id="authTokenInput" autocomplete="off" placeholder="Enter administrator access key" style="width: 100%; padding: 0.7rem 0.95rem; background: var(--input-bg); border: 1px solid var(--border-strong); border-radius: 8px; color: var(--text-primary); font-size: 0.92rem; outline: none;">
                             <button type="button" class="password-eye-btn" id="authTokenToggleBtn" onclick="toggleAuthPasswordVisibility('authTokenInput', 'authTokenToggleBtn')" aria-label="Show access key">👁️ Show</button>
                         </div>
                     </div>
@@ -1461,10 +1474,13 @@
     <script src="/static/crm/api.js"></script>
     <script src="/static/crm/state.js"></script>
     <script src="/static/crm/inspector.js"></script>
+    <script src="/static/crm/vendor_pack_panel.js"></script>
     <script src="/static/crm/inspector_side.js"></script>
     <script src="/static/crm/inspector_docs.js"></script>
     <script src="/static/crm/tender_page.js"></script>
     <script src="/static/crm/inbox_view.js"></script>
+    <script src="/static/crm/portal_shortlist_view.js"></script>
+    <script src="/static/crm/vendor_portal_view.js"></script>
     <script src="/static/crm/folders_view.js"></script>
     <script src="/static/crm/admin_users_view.js"></script>
     <script src="/static/app.js"></script>

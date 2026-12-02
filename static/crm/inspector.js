@@ -25,12 +25,17 @@
             const opts = options || {};
             const tender = opts.tender || {};
             const crmTender = opts.crmTender || null;
-            const bidNo = (crmTender && crmTender.bid_no) || tender.bid_no || '';
+            const state = window.CRMState;
+            const isVendor = state.isVendor();
+            const rawBidNo = (crmTender && crmTender.bid_no) || tender.bid_no || '';
+            const refCode = (crmTender && crmTender.ref_code) || tender.ref_code || '';
+            const crmIdFallback = (crmTender && (crmTender.id || crmTender.crm_tender_id)) ? String(crmTender.id || crmTender.crm_tender_id) : '';
+            const lookupId = isVendor ? (refCode || crmIdFallback) : (rawBidNo || refCode || crmIdFallback);
+            const bidNo = isVendor ? '' : rawBidNo;
 
             this.activeContainer = container;
             const reqId = ++this.requestCounter;
 
-            const state = window.CRMState;
             let defaultCompId = (crmTender && crmTender.company_id) || state.inspector.targetCompanyId || 'etspl';
             if (!state.getCompanyById(defaultCompId) && state.companies.length > 0) {
                 defaultCompId = state.companies[0].id;
@@ -42,10 +47,13 @@
                 tender: tender,
                 crmTender: crmTender,
                 bidNo: bidNo,
+                refCode: refCode,
+                lookupId: lookupId,
                 mode: opts.mode || 'inbox',
                 previewData: null,
-                activeTab: { type: 'rfp', id: 'main_rfp' },
-                docReady: !bidNo,
+                activeTab: isVendor ? { type: 'vendor_brief', id: 'vendor_brief' } : { type: 'rfp', id: 'main_rfp' },
+                userPickedTab: false,
+                docReady: !lookupId,
                 docSignature: null,
                 targetCompanyId: defaultCompId,
                 targetSubfolderId: defaultSfId ? String(defaultSfId) : '',
@@ -55,13 +63,13 @@
             };
 
             this.renderView();
-            if (!bidNo) return;
+            if (!lookupId) return;
 
             await this.loadPreview(reqId);
             if (reqId !== this.requestCounter) return;
             this.context.docReady = true;
             this.renderSide();
-            this.renderDoc();
+            this.renderDoc(true);
 
             await this.hydrateFullAnalysis(reqId);
         },
@@ -69,12 +77,15 @@
         async loadPreview(reqId) {
             const ctx = this.context;
             try {
-                const preview = await window.CRMApi.getTenderPreview(ctx.bidNo);
+                const preview = await window.CRMApi.getTenderPreview(ctx.lookupId || ctx.bidNo || ctx.refCode);
                 if (reqId !== this.requestCounter) return;
                 ctx.previewData = preview.preview || preview.data || preview;
+                if (ctx.previewData && ctx.previewData.ref_code && !ctx.refCode) {
+                    ctx.refCode = ctx.previewData.ref_code;
+                }
                 const assignments = this.getAssignments();
                 if (assignments.length > 0) {
-                    window.CRMState.setAssignmentsForBid(ctx.bidNo, assignments);
+                    if (ctx.bidNo) window.CRMState.setAssignmentsForBid(ctx.bidNo, assignments);
                     if (!ctx.crmTender) ctx.crmTender = assignments[0];
                 }
             } catch (_err) {
@@ -136,16 +147,30 @@
             return null;
         },
 
-        /** Merged view of the tender: preview record < list record < CRM dossier. */
+        /** Merged view of the tender: preview record + list record + CRM dossier. */
         getBaseTender() {
             const ctx = this.context;
             const p = ctx.previewData || {};
-            return Object.assign({}, p.tender || {}, ctx.tender || {}, ctx.crmTender || {});
+            const merged = Object.assign({}, p.tender || {}, ctx.tender || {}, ctx.crmTender || {});
+            ['ref_code', 'department', 'organisation', 'location', 'work_category', 'quantity', 'start_date', 'end_date', 'est_value_inr', 'est_value_estimated', 'vendor_pack', 'admin_vendor_pack', 'sl_no'].forEach((k) => {
+                if ((merged[k] === undefined || merged[k] === null || merged[k] === '') && p[k] !== undefined && p[k] !== null && p[k] !== '') {
+                    merged[k] = p[k];
+                }
+            });
+            if (p.vendor_pack) merged.vendor_pack = p.vendor_pack;
+            if (p.admin_vendor_pack) merged.admin_vendor_pack = p.admin_vendor_pack;
+            if (window.CRMState.isVendor()) {
+                merged.bid_no = '';
+                merged.emd_amount = null;
+            }
+            return merged;
         },
 
         async refreshPreview() {
             const ctx = this.context;
-            const preview = await window.CRMApi.getTenderPreview(ctx.bidNo).catch(() => null);
+            const ident = ctx.lookupId || ctx.bidNo || ctx.refCode;
+            if (!ident) return;
+            const preview = await window.CRMApi.getTenderPreview(ident).catch(() => null);
             if (preview) {
                 ctx.previewData = preview.preview || preview.data || preview;
             }
@@ -244,6 +269,7 @@
 
         setActiveTab(tab) {
             this.context.activeTab = tab;
+            this.context.userPickedTab = true;
             this.renderDoc(true);
         },
 
@@ -381,11 +407,25 @@
             saveBtn.textContent = 'Saving...';
             try {
                 const targetId = isAdmin ? await this.ensureInCrmFolder() : this.getActiveCrmTenderId();
-                if (!targetId) throw new Error('This tender is not in a CRM folder yet');
-                const res = await window.CRMApi.updateDecision(targetId, payload);
+                let res;
+                if (targetId) {
+                    res = await window.CRMApi.updateDecision(targetId, payload);
+                } else if (!isAdmin && this.context && this.context.refCode) {
+                    res = await window.CRMApi.submitVendorFeedDecision({
+                        ref_code: this.context.refCode,
+                        vendor_decision: payload.vendor_decision,
+                        vendor_remarks: payload.vendor_remarks
+                    });
+                } else {
+                    throw new Error('This tender is not in a CRM folder yet');
+                }
                 const updated = res.tender || res.crm_tender || payload;
-                if (this.context.crmTender) {
-                    this.context.crmTender = Object.assign({}, this.context.crmTender, updated);
+                this.context.crmTender = Object.assign({}, this.context.crmTender || {}, updated);
+                if (this.context.tender) {
+                    this.context.tender = Object.assign({}, this.context.tender, {
+                        vendor_decision: updated.vendor_decision || payload.vendor_decision,
+                        vendor_remarks: updated.vendor_remarks !== undefined ? updated.vendor_remarks : payload.vendor_remarks
+                    });
                 }
                 window.crmToast('Participation response saved.', 'success');
                 if (typeof this.context.onUpdated === 'function') this.context.onUpdated(updated);

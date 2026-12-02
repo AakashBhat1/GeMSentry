@@ -24,6 +24,7 @@ COMPANY_PROFILE_EXAMPLE_PATH = os.path.join(CONFIG_DIR, "company_profile.json")
 SOURCES_PATH = os.path.join(CONFIG_DIR, "sources.json")
 SEARCH_CONCEPTS_PATH = os.path.join(CONFIG_DIR, "search_concepts.json")
 HISTORY_PATH = os.path.join(DATA_DIR, "history.json")
+LAST_SCRAPE_STATUS_PATH = os.path.join(DATA_DIR, "last_scrape_status.json")
 SERVER_CONFIG_PATH = os.path.join(CONFIG_DIR, "server_config.json")
 
 # Legacy root-level paths (pre-Phase-4) for resilient loaders

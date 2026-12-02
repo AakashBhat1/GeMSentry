@@ -317,8 +317,43 @@
         getCsvPreview(fileId) {
             return requestJson(`/api/crm/files/${encodeURIComponent(fileId)}/csv-preview`);
         },
-        async downloadCompanyExcel(companyId, subfolderId) {
-            const qs = subfolderId ? `?subfolder_id=${encodeURIComponent(subfolderId)}` : '';
+        getPackCsvPreview(packFileId) {
+            return requestJson(`/api/crm/pack-files/${encodeURIComponent(packFileId)}/csv-preview`);
+        },
+        getVendorFeed(params) {
+            const qs = new URLSearchParams();
+            Object.entries(params || {}).forEach(([k, v]) => {
+                if (v !== undefined && v !== null && String(v).trim() !== '') {
+                    qs.set(k, String(v).trim());
+                }
+            });
+            const suffix = qs.toString() ? `?${qs.toString()}` : '';
+            return requestJson(`/api/crm/vendor-feed${suffix}`);
+        },
+        submitVendorFeedDecision(payload) {
+            return requestJson('/api/crm/vendor-feed/decision', {
+                method: 'POST',
+                body: payload
+            });
+        },
+        setPackFileVisibility(packFileId, vendorVisible) {
+            return requestJson(`/api/crm/pack-files/${encodeURIComponent(packFileId)}/visibility`, {
+                method: 'POST',
+                body: { vendor_visible: Boolean(vendorVisible) }
+            });
+        },
+        extractVendorPack(identifier, opts) {
+            const encoded = encodeURIComponent(String(identifier || '').trim());
+            return requestJson(`/api/crm/vendor-pack/${encoded}/extract`, {
+                method: 'POST',
+                body: Object.assign({ use_agy: true, force: true }, opts || {})
+            });
+        },
+        async downloadCompanyExcel(companyId, subfolderId, deadlineScope) {
+            const params = new URLSearchParams();
+            if (subfolderId) params.set('subfolder_id', String(subfolderId));
+            if (deadlineScope) params.set('deadline_scope', String(deadlineScope));
+            const qs = params.toString() ? `?${params.toString()}` : '';
             const url = `/api/crm/export/${encodeURIComponent(companyId)}.xlsx${qs}`;
             const res = await window.fetch(url);
             if (!res.ok) {
@@ -340,6 +375,9 @@
         },
         upsertUser(payload) {
             return requestJson('/api/crm/users', { method: 'POST', body: payload });
+        },
+        deleteUser(userId) {
+            return requestJson(`/api/crm/users/${encodeURIComponent(userId)}/delete`, { method: 'POST', body: {} });
         },
         migrateFolders(force) {
             return requestJson('/api/crm/migrate-folders', {

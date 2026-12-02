@@ -101,7 +101,12 @@ def verify_auth_token():
         _set_auth_cookie(resp, token)
         return resp
 
-    session_user = crm_auth_service.resolve_session(token) if token else None
+    session_user = None
+    if token:
+        try:
+            session_user = crm_auth_service.resolve_session(token)
+        except Exception as exc:
+            logger.debug("CRM session verification unavailable: %s", exc)
     if session_user is not None:
         crm_auth_service.clear_failed_attempts(client_ip)
         resp = jsonify({

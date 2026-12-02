@@ -3,22 +3,27 @@
 import json
 import os
 import threading
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any
-from collections.abc import Iterable
 
 import paths
 from gemsentry.constants import logger
 from gemsentry.sources.base import BaseAdapter, UnsupportedAdapter
 from gemsentry.sources.bhel import BHELAdapter
 from gemsentry.sources.gepnic import GePNICAdapter
+from gemsentry.sources.hal import HALAdapter
 from gemsentry.sources.isro import ISROAdapter
+from gemsentry.sources.public_portals import BDLAdapter, RailTelAdapter
 
 # engine name -> adapter class. Adding a portal family means adding one entry.
 ENGINES: dict[str, type[BaseAdapter]] = {
     "gepnic": GePNICAdapter,
     "isro": ISROAdapter,
     "bhel": BHELAdapter,
+    "hal": HALAdapter,
+    "bdl": BDLAdapter,
+    "railtel": RailTelAdapter,
 }
 
 # GeM is not fanned out here: it has its own pipeline (cookie/CSRF handshake,

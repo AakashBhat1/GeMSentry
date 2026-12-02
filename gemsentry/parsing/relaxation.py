@@ -401,3 +401,21 @@ def parse_exemption_pair(text_clean, kind):
     """
     r = parse_relaxation_block(text_clean, kind)
     return r["exp"], r["turn"], r["exp_parsed"], r["turn_parsed"]
+
+
+_NIT_MSE_EMD_EXEMPT_RX = re.compile(
+    r"(?:"
+    r"(?:MSEs?|Micro\s+and\s+Small\s+Enterprises?|Start\s*-?\s*ups?|Udyam)"
+    r"[^.]{0,120}?\bexempt(?:ed)?\s+from\s+(?:payment\s+of\s+|submitting\s+)?(?:EMD|Earnest\s+Money|Bid\s+Security)"
+    r"|(?:EMD|Earnest\s+Money|Bid\s+Security)\s+exemption[^.]{0,100}?"
+    r"(?:allowed|applicable|available)[^.]{0,80}?(?:MSEs?|Micro\s+and\s+Small|Start\s*-?\s*ups?)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def detect_nit_mse_emd_exemption(text_clean: str | None) -> bool:
+    """True when NIT prose explicitly exempts MSEs/Startups from EMD / Bid Security."""
+    if not text_clean:
+        return False
+    return bool(_NIT_MSE_EMD_EXEMPT_RX.search(text_clean))

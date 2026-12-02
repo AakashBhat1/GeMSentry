@@ -52,6 +52,9 @@ def get_failed_analysis(reason):
         "fit_score": None,
         "fit_breakdown": [],
         "business_line": None,
+        "annexure_count": 0,
+        "annexure_kinds": [],
+        "has_external_atc": False,
         "recommendation": None,
         "priority_score": None
     }

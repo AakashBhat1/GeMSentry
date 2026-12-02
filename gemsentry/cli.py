@@ -1,14 +1,23 @@
-"""Command-line entry point for scraping and deadline filtering.
+"""Command-line entry point for the daily portal run and deadline filtering.
 
 Usage:  python -m gemsentry.cli --keywords drone "power supply" --pages 3
+
+GeM is manual-import only (see ``gemsentry.sources.gem.policy``): a run
+refreshes stored tenders and queries the non-GeM portals. The old GeM-only
+flags are still accepted so existing scheduled tasks keep working, and are
+ignored.
 """
 import argparse
 import datetime
 import sys
 
+from gemsentry.config_store import load_keywords
 from gemsentry.constants import logger
 from gemsentry.dateparse import parse_gem_date
-from gemsentry.pipeline import scrape
+from gemsentry.pipeline import ingest_external_tenders, scrape
+from gemsentry.search import expand_keywords
+from gemsentry.sources.gem.policy import GEM_MANUAL_IMPORT_NOTICE
+from gemsentry.sources import SourceRegistry
 from gemsentry.storage import load_existing_metadata
 
 SORT_CHOICES = [
@@ -20,20 +29,22 @@ SORT_CHOICES = [
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description="GeM RFP Acquisition CLI Scraper")
+    parser = argparse.ArgumentParser(description="GeMSentry daily portal run")
     parser.add_argument("--keywords", nargs="+", help="Keywords list to search")
     parser.add_argument("--pages", type=int, default=None,
-                        help="Optional page limit per query; default continues through results")
+                        help="Optional page limit per portal query (default 10)")
     parser.add_argument("--sort", default="Bid-Start-Date-Latest", choices=SORT_CHOICES,
-                        help="Sort order option")
+                        help="Ignored: GeM search order (GeM is manual-import only)")
     parser.add_argument("--min-days-left", type=int, default=None,
                         help="Filter tenders ending after at least N days from today")
     parser.add_argument("--max-days-left", type=int, default=None,
                         help="Filter tenders ending within at most M days from today")
     parser.add_argument("--target-per-keyword", type=int, default=None,
-                        help="Target goal: minimum tenders ending in date window per keyword")
+                        help="Ignored: GeM search goal (GeM is manual-import only)")
     parser.add_argument("--filter-only", action="store_true",
-                        help="Only filter existing database tenders without running a new scrape")
+                        help="Only filter existing database tenders without running the portals")
+    parser.add_argument("--include-external", action="store_true",
+                        help="Ignored: the non-GeM portals always run now")
     return parser
 
 
@@ -71,15 +82,17 @@ def main(argv=None):
         all_tenders = list(load_existing_metadata().values())
         logger.info("--- Filtering Existing Tenders (%d Total) ---", len(all_tenders))
     else:
-        all_tenders, _ = scrape(
-            selected_keywords=args.keywords,
-            max_pages=args.pages,
-            sort_order=args.sort,
-            target_count=args.target_per_keyword,
-            min_days_left=args.min_days_left,
-            max_days_left=args.max_days_left,
-            warnings=warnings,
-        )
+        logger.warning("%s", GEM_MANUAL_IMPORT_NOTICE)
+        scrape()
+        try:
+            registry = SourceRegistry()
+            ext_kws = list(expand_keywords(args.keywords or load_keywords()))
+            extra = registry.fetch_from_all_active(ext_kws, max_pages=args.pages or 10)
+            if extra:
+                ingest_external_tenders(extra, fetch_pdfs=True)
+        except Exception as exc:
+            warnings.append(f"External portal search did not complete: {exc}")
+        all_tenders = list(load_existing_metadata().values())
 
     for warning in warnings:
         logger.error("%s", warning)

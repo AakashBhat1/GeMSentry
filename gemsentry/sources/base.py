@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 from gemsentry.constants import logger
+from gemsentry.textmatch import keyword_hit
 
 
 def squash(value: str | None) -> str:
@@ -44,6 +45,7 @@ class BaseAdapter(ABC):
         url: str = "",
         pdf_url: str = "",
         published_date: str = "",
+        matched_keywords: list[str] | None = None,
         raw_data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Format one portal row into GeMSentry's standard external schema."""
@@ -64,16 +66,32 @@ class BaseAdapter(ABC):
             "url": url or self.url,
             "pdf_url": pdf_url,
             "scraped_at": now_str,
+            "matched_keywords": [squash(k) for k in (matched_keywords or []) if squash(k)],
             "raw_data": raw_data or {},
         }
 
     @staticmethod
-    def matches_keywords(text: str, keywords_lower: list[str]) -> bool:
-        """Empty keyword list means 'accept everything'."""
+    def matched_keywords(text: str, keywords_lower: list[str]) -> list[str]:
+        """Return whole-word matched keywords preserving query order."""
+        if not keywords_lower or not text:
+            return []
+        hits: list[str] = []
+        seen: set[str] = set()
+        for kw in keywords_lower:
+            clean = (kw or "").strip()
+            if not clean or clean in seen:
+                continue
+            if keyword_hit(clean, text):
+                hits.append(clean)
+                seen.add(clean)
+        return hits
+
+    @classmethod
+    def matches_keywords(cls, text: str, keywords_lower: list[str]) -> bool:
+        """Empty keyword list means 'accept everything'; otherwise require whole-word hit."""
         if not keywords_lower:
             return True
-        haystack = (text or "").lower()
-        return any(kw in haystack for kw in keywords_lower)
+        return bool(cls.matched_keywords(text, keywords_lower))
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.source_id} enabled={self.enabled}>"

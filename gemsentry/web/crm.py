@@ -165,6 +165,10 @@ def upsert_crm_company():
                 return jsonify({"error": "company_type must be admin, vendor, or internal."}), 400
             payload["company_type"] = ctype_clean
 
+        for opt_str in ("category", "vendor_sheet_key", "auto_business_line"):
+            if opt_str in payload and payload[opt_str] is not None:
+                payload[opt_str] = str(payload[opt_str]).strip()[:80]
+
         company = _crm().create_or_update_company(payload)
         return jsonify({"company": company})
     except PermissionError as exc:
@@ -229,6 +233,7 @@ def list_crm_tenders():
         q = (request.args.get("q") or "").strip()[:200]
         stage = (request.args.get("stage") or "").strip()[:64]
         vendor_decision = (request.args.get("vendor_decision") or "").strip()[:64]
+        deadline_scope = (request.args.get("deadline_scope") or "").strip().lower()[:32]
 
         tenders = _crm().list_tenders(
             user,
@@ -238,6 +243,7 @@ def list_crm_tenders():
             q=q,
             stage=stage,
             vendor_decision=vendor_decision,
+            deadline_scope=deadline_scope,
         )
         return jsonify({"tenders": tenders, "count": len(tenders)})
     except PermissionError as exc:
@@ -555,7 +561,13 @@ def export_company_workbook(company_id: str):
             return jsonify({"error": "Forbidden: cannot export another company's workbook."}), 403
 
         subfolder_id = _parse_optional_int(request.args.get("subfolder_id"), "subfolder_id")
-        xlsx_path = _crm().export_company_excel(company_id, user, subfolder_id=subfolder_id)
+        deadline_scope = (request.args.get("deadline_scope") or "").strip().lower()[:32]
+        xlsx_path = _crm().export_company_excel(
+            company_id,
+            user,
+            subfolder_id=subfolder_id,
+            deadline_scope=deadline_scope,
+        )
         if not xlsx_path:
             return jsonify({"error": "Workbook not found."}), 404
         real_path = os.path.realpath(xlsx_path)
@@ -614,6 +626,25 @@ def manage_crm_users():
         return fail(exc)
 
 
+@crm_bp.route("/api/crm/users/<user_id>/delete", methods=["POST"])
+def delete_crm_user(user_id: str):
+    _, err_resp = _require_admin()
+    if err_resp is not None:
+        return err_resp
+    clean_id = (user_id or "").strip()
+    if not clean_id or len(clean_id) > 64:
+        return jsonify({"error": "Invalid user id."}), 400
+    try:
+        deleted = crm_auth_service.delete_user_account(clean_id)
+        if not deleted:
+            return jsonify({"error": "User not found."}), 404
+        return jsonify({"deleted": True, "id": clean_id})
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return fail(exc)
+
+
 @crm_bp.route("/api/crm/migrate-folders", methods=["POST"])
 def migrate_legacy_folders():
     _, err_resp = _require_admin()
@@ -628,6 +659,207 @@ def migrate_legacy_folders():
         return jsonify(summary)
     except PermissionError as exc:
         return jsonify({"error": str(exc)}), 403
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return fail(exc)
+
+
+# ----------------------------------------------------------------------
+# Vendor Two-Window Feed, Deduplicated Pack Files & Dell Shortlist Sync
+# ----------------------------------------------------------------------
+
+@crm_bp.route("/api/crm/vendor-feed", methods=["GET"])
+def get_vendor_feed():
+    user, err_resp = _require_user()
+    if err_resp is not None:
+        return err_resp
+    try:
+        req_cid = (request.args.get("company_id") or "").strip() or None
+        if req_cid and not ID_RE.match(req_cid):
+            return jsonify({"error": "Invalid company_id."}), 400
+        window = (request.args.get("window") or "selected").strip().lower()
+        if window not in ("selected", "scraped"):
+            return jsonify({"error": "window must be 'selected' or 'scraped'."}), 400
+        q = (request.args.get("q") or "").strip()[:200]
+        vendor_decision = (request.args.get("vendor_decision") or "").strip()[:64]
+        deadline_scope = (request.args.get("deadline_scope") or "realistic").strip().lower()[:32]
+        res = _crm().list_vendor_feed(
+            user,
+            company_id=req_cid,
+            window=window,
+            q=q,
+            vendor_decision=vendor_decision,
+            deadline_scope=deadline_scope,
+        )
+        return jsonify(res)
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return fail(exc)
+
+
+@crm_bp.route("/api/crm/vendor-feed/decision", methods=["POST"])
+def post_vendor_feed_decision():
+    user, err_resp = _require_user()
+    if err_resp is not None:
+        return err_resp
+    data, err_resp = _json_object()
+    if err_resp is not None:
+        return err_resp
+    try:
+        identifier = str(data.get("ref_code") or data.get("crm_tender_id") or "").strip()
+        if not identifier or len(identifier) > 128 or ".." in identifier:
+            return jsonify({"error": "Valid ref_code or crm_tender_id is required."}), 400
+        vendor_decision = str(data.get("vendor_decision") or "").strip()
+        if not vendor_decision or len(vendor_decision) > 64:
+            return jsonify({"error": "Valid vendor_decision is required."}), 400
+        vendor_remarks = str(data.get("vendor_remarks") or "").strip()
+        if len(vendor_remarks) > 4000:
+            return jsonify({"error": "vendor_remarks exceeds 4000 characters."}), 400
+        company_id = (str(data.get("company_id") or "").strip() or None) if _is_admin(user) else None
+        if company_id and not ID_RE.match(company_id):
+            return jsonify({"error": "Invalid company_id."}), 400
+
+        res = _crm().submit_vendor_feed_decision(
+            identifier,
+            user,
+            vendor_decision=vendor_decision,
+            vendor_remarks=vendor_remarks,
+            company_id=company_id,
+        )
+        return jsonify(res)
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return fail(exc)
+
+
+@crm_bp.route("/api/crm/pack-files/<int:pack_file_id>", methods=["GET"])
+def download_pack_file(pack_file_id: int):
+    user, err_resp = _require_user()
+    if err_resp is not None:
+        return err_resp
+    try:
+        pf_row, abs_path, err = _crm().get_authorized_pack_file(pack_file_id, user)
+        if err:
+            return jsonify({"error": err}), _error_status_from_message(err, default_status=403)
+        if not pf_row or not abs_path:
+            return jsonify({"error": "File not found."}), 404
+
+        base_dir = os.path.realpath(paths.TENDERS_DIR)
+        real_path = os.path.realpath(abs_path)
+        if not _is_within_dir(base_dir, real_path) or not os.path.isfile(real_path):
+            return jsonify({"error": "File not found."}), 404
+
+        inline_req = request.args.get("inline") in ("1", "true", "yes")
+        ext = os.path.splitext(real_path)[1].lower()
+        safe_download_name = secure_filename(
+            os.path.basename(pf_row.get("filename") or os.path.basename(real_path))
+        ) or f"document{ext or '.pdf'}"
+        as_attachment = not (inline_req and ext == ".pdf")
+        mimetype = "application/pdf" if ext == ".pdf" else None
+        return send_file(
+            real_path,
+            as_attachment=as_attachment,
+            download_name=safe_download_name,
+            mimetype=mimetype,
+        )
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
+    except FileNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except Exception as exc:
+        return fail(exc)
+
+
+@crm_bp.route("/api/crm/pack-files/<int:pack_file_id>/csv-preview", methods=["GET"])
+def preview_pack_csv(pack_file_id: int):
+    user, err_resp = _require_user()
+    if err_resp is not None:
+        return err_resp
+    try:
+        raw_max = request.args.get("max_rows", "100")
+        max_rows = _parse_optional_int(raw_max, "max_rows") or 100
+        max_rows = max(1, min(max_rows, 500))
+        preview, err = _crm().preview_pack_csv_file(pack_file_id, user, max_rows=max_rows)
+        if err:
+            return jsonify({"error": err}), _error_status_from_message(err, default_status=403)
+        if preview is None:
+            return jsonify({"error": "CSV preview not available."}), 404
+        return jsonify(preview)
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return fail(exc)
+
+
+@crm_bp.route("/api/crm/pack-files/<int:pack_file_id>/visibility", methods=["POST"])
+def toggle_pack_file_visibility(pack_file_id: int):
+    _, err_resp = _require_admin()
+    if err_resp is not None:
+        return err_resp
+    data, err_resp = _json_object()
+    if err_resp is not None:
+        return err_resp
+    try:
+        if "vendor_visible" not in data or not isinstance(data["vendor_visible"], bool):
+            return jsonify({"error": "Boolean vendor_visible is required."}), 400
+        updated = _crm().set_pack_file_visibility(pack_file_id, data["vendor_visible"])
+        return jsonify({"file": updated})
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return fail(exc)
+
+
+@crm_bp.route("/api/crm/vendor-pack/<path:identifier>/extract", methods=["POST"])
+def trigger_vendor_pack_extract(identifier: str):
+    _, err_resp = _require_admin()
+    if err_resp is not None:
+        return err_resp
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "JSON body must be an object."}), 400
+    clean_ident = (identifier or "").strip()
+    if not clean_ident or len(clean_ident) > 128 or ".." in clean_ident:
+        return jsonify({"error": "Invalid tender identifier."}), 400
+    try:
+        use_agy = bool(data.get("use_agy", True))
+        force_agy = bool(data.get("force", True))
+        pack = _crm().extract_vendor_pack_for_bid(clean_ident, use_agy=use_agy, force_agy=force_agy)
+        return jsonify({"status": "ok", "vendor_pack": pack})
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return fail(exc)
+
+
+@crm_bp.route("/api/crm/ai-shortlist-sync", methods=["POST"])
+def sync_ai_shortlist_from_dell():
+    _, err_resp = _require_admin()
+    if err_resp is not None:
+        return err_resp
+    data, err_resp = _json_object()
+    if err_resp is not None:
+        return err_resp
+    try:
+        res = _crm().sync_dell_shortlist(data)
+        return jsonify(res)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:

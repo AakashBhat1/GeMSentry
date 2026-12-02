@@ -416,7 +416,7 @@ def test_a_crashed_scrape_reports_failure_not_idle_success(web_context, monkeypa
         raise RuntimeError("portal unreachable")
 
     monkeypatch.setattr(ctx.scraper, "scrape", crash)
-    ctx.run_scraper_thread(["drone"], 1, "Bid-Start-Date-Latest")
+    ctx.run_scraper_thread(["drone"], 1)
 
     assert ctx.scrape_status["status"] == ctx.JOB_IDLE
     assert ctx.scrape_status["outcome"] == ctx.OUTCOME_FAILED
@@ -430,7 +430,7 @@ def test_a_clean_scrape_reports_success(web_context, monkeypatch):
     monkeypatch.setattr(ctx.source_registry, "runnable_adapters", lambda: [])
     monkeypatch.setattr(ctx.live_excel_manager, "on_scrape_completed", lambda: None)
 
-    ctx.run_scraper_thread(["drone"], 1, "Bid-Start-Date-Latest")
+    ctx.run_scraper_thread(["drone"], 1)
 
     assert ctx.scrape_status["outcome"] == ctx.OUTCOME_SUCCEEDED
     assert ctx.scrape_status["error"] is None
@@ -444,7 +444,7 @@ def test_an_empty_but_successful_search_is_still_a_success(web_context, monkeypa
     monkeypatch.setattr(ctx.source_registry, "runnable_adapters", lambda: [])
     monkeypatch.setattr(ctx.live_excel_manager, "on_scrape_completed", lambda: None)
 
-    ctx.run_scraper_thread(["drone"], 1, "Bid-Start-Date-Latest")
+    ctx.run_scraper_thread(["drone"], 1)
 
     assert ctx.scrape_status["outcome"] == ctx.OUTCOME_SUCCEEDED
     assert ctx.scrape_status["new_count"] == 0
@@ -465,30 +465,39 @@ def test_a_portal_that_fails_makes_the_run_partial(web_context, monkeypatch):
     monkeypatch.setattr(ctx.source_registry, "fetch_from_all_active", boom)
     monkeypatch.setattr(ctx.live_excel_manager, "on_scrape_completed", lambda: None)
 
-    ctx.run_scraper_thread(["drone"], 1, "Bid-Start-Date-Latest")
+    ctx.run_scraper_thread(["drone"], 1)
 
     assert ctx.scrape_status["outcome"] == ctx.OUTCOME_PARTIAL
     assert any("CPPP timed out" in w for w in ctx.scrape_status["warnings"])
 
 
-def test_a_single_bid_acquisition_that_found_nothing_is_not_a_success(web_context, monkeypatch):
+def test_a_gem_import_with_no_bid_document_is_not_a_success(web_context, monkeypatch):
     ctx = web_context
-    monkeypatch.setattr(ctx.scraper, "scrape_single_bid", lambda **_k: None)
+    from gemsentry.gem_import import ImportReport
 
-    ctx.run_scraper_id_thread("GEM/2026/B/404")
+    monkeypatch.setattr(
+        ctx.gem_import, "import_gem_pdfs",
+        lambda pdfs, skipped=None: ImportReport(skipped=[("x.pdf", "not a GeM bid document")]),
+    )
+
+    ctx.run_gem_import_thread([], [])
 
     assert ctx.scrape_status["outcome"] == ctx.OUTCOME_FAILED
-    assert "GEM/2026/B/404" in ctx.scrape_status["error"]
+    assert "No GeM bid document" in ctx.scrape_status["error"]
+    assert ctx.scrape_status["warnings"] == ["Skipped x.pdf: not a GeM bid document"]
 
 
-def test_a_single_bid_acquisition_that_worked_reports_success(web_context, monkeypatch):
+def test_a_gem_import_that_worked_reports_success(web_context, monkeypatch):
     ctx = web_context
+    from gemsentry.gem_import import ImportReport
+
     monkeypatch.setattr(
-        ctx.scraper, "scrape_single_bid", lambda **_k: {"bid_no": "GEM/2026/B/1"}
+        ctx.gem_import, "import_gem_pdfs",
+        lambda pdfs, skipped=None: ImportReport(new_bids=["GEM/2026/B/1"], updated_bids=["GEM/2026/B/2"]),
     )
     monkeypatch.setattr(ctx.live_excel_manager, "on_scrape_completed", lambda: None)
 
-    ctx.run_scraper_id_thread("GEM/2026/B/1")
+    ctx.run_gem_import_thread([], [])
 
     assert ctx.scrape_status["outcome"] == ctx.OUTCOME_SUCCEEDED
     assert ctx.scrape_status["new_count"] == 1

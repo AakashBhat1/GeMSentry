@@ -53,6 +53,7 @@
 
         buildDocumentTabsBar(baseTender, crmFiles, embedded, isAdmin) {
             const ctx = this.context;
+            const isVendor = window.CRMState.isVendor();
             const active = ctx.activeTab || {};
             const tabButtons = [];
 
@@ -64,25 +65,33 @@
                 onClick
             });
 
-            tabButtons.push(tab('📄 Main RFP', active.type === 'rfp', () => this.setActiveTab({ type: 'rfp', id: 'main_rfp' })));
+            if (isVendor) {
+                tabButtons.push(tab('📋 Technical Brief & Specs', active.type === 'vendor_brief', () => this.setActiveTab({ type: 'vendor_brief', id: 'vendor_brief' })));
+            } else {
+                tabButtons.push(tab('📄 Main RFP', active.type === 'rfp', () => this.setActiveTab({ type: 'rfp', id: 'main_rfp' })));
+                tabButtons.push(tab('📋 Vendor Brief', active.type === 'vendor_brief', () => this.setActiveTab({ type: 'vendor_brief', id: 'vendor_brief' }), 'Preview the clean specification brief shared with vendors'));
+            }
 
             (crmFiles || []).forEach((file) => {
-                if (file.file_kind === 'rfp') return; // covered by the Main RFP tab
+                if (file.file_kind === 'rfp') return; // covered by the Main RFP tab for Admin; hidden for Vendor
                 const isActive = active.type === 'crm_file' && String(active.id) === String(file.id);
+                const dupNote = file.duplicate_count > 1 ? ` (${file.duplicate_count}x identical links deduplicated)` : '';
                 tabButtons.push(tab(fileKindLabel(file.file_kind, file.filename), isActive,
-                    () => this.setActiveTab({ type: 'crm_file', id: file.id, file }), file.filename));
+                    () => this.setActiveTab({ type: 'crm_file', id: file.id, file }), `${file.filename || ''}${dupNote}`));
             });
 
-            const downloadedUrls = new Set((crmFiles || []).map((f) => f.source_url).filter(Boolean));
-            (embedded || []).forEach((ann, idx) => {
-                const url = ann.url || ann.href || '';
-                if (!url || downloadedUrls.has(url)) return;
-                const tabId = `emb_${idx}`;
-                const kind = ann.file_kind || ann.kind || 'annexure';
-                const label = kind === 'boq' ? '📊 GeM BOQ' : (kind === 'tech_spec' ? '📑 GeM Tech Spec' : (kind === 'atc' ? '📎 GeM ATC' : `📎 GeM Doc ${idx + 1}`));
-                const isActive = active.type === 'embedded' && active.id === tabId;
-                tabButtons.push(tab(label, isActive, () => this.setActiveTab({ type: 'embedded', id: tabId, annexure: ann }), url));
-            });
+            if (!isVendor) {
+                const downloadedUrls = new Set((crmFiles || []).map((f) => f.source_url).filter(Boolean));
+                (embedded || []).forEach((ann, idx) => {
+                    const url = ann.url || ann.href || '';
+                    if (!url || downloadedUrls.has(url)) return;
+                    const tabId = `emb_${idx}`;
+                    const kind = ann.file_kind || ann.kind || 'annexure';
+                    const label = kind === 'boq' ? '📊 GeM BOQ' : (kind === 'tech_spec' ? '📑 GeM Tech Spec' : (kind === 'atc' ? '📎 GeM ATC' : `📎 GeM Doc ${idx + 1}`));
+                    const isActive = active.type === 'embedded' && active.id === tabId;
+                    tabButtons.push(tab(label, isActive, () => this.setActiveTab({ type: 'embedded', id: tabId, annexure: ann }), url));
+                });
+            }
 
             return el('div', { className: 'crm-doc-tabs-bar' }, [
                 el('div', { className: 'crm-doc-tabs-list' }, tabButtons),
@@ -164,12 +173,17 @@
 
         renderActiveDocument(viewerArea, baseTender, crmFiles, embedded) {
             clear(viewerArea);
-            const active = this.context.activeTab || { type: 'rfp' };
+            const isVendor = window.CRMState.isVendor();
+            const active = this.context.activeTab || (isVendor ? { type: 'vendor_brief' } : { type: 'rfp' });
             if (active.type === 'crm_file' && active.file) {
                 this.renderCrmFile(viewerArea, active.file);
                 return;
             }
-            if (active.type === 'embedded' && active.annexure) {
+            if ((active.type === 'vendor_brief' || isVendor) && window.CRMVendorPackPanel) {
+                window.CRMVendorPackPanel.buildVendorBriefViewer(this, viewerArea, baseTender, crmFiles);
+                return;
+            }
+            if (active.type === 'embedded' && active.annexure && !isVendor) {
                 this.renderEmbeddedLink(viewerArea, active.annexure);
                 return;
             }
@@ -178,8 +192,12 @@
 
         renderCrmFile(viewerArea, f) {
             const fname = String(f.filename || '').toLowerCase();
-            const inlineUrl = `/api/crm/files/${encodeURIComponent(f.id)}?inline=1`;
-            const downloadUrl = `/api/crm/files/${encodeURIComponent(f.id)}`;
+            const inlineUrl = f.inline_url || (f.pack_file_id
+                ? `/api/crm/pack-files/${encodeURIComponent(f.pack_file_id)}?inline=1`
+                : `/api/crm/files/${encodeURIComponent(f.id)}?inline=1`);
+            const downloadUrl = f.download_url || (f.pack_file_id
+                ? `/api/crm/pack-files/${encodeURIComponent(f.pack_file_id)}`
+                : `/api/crm/files/${encodeURIComponent(f.id)}`);
             viewerArea.appendChild(this.buildViewerToolbar(`📎 ${f.filename || 'Document'} (${f.file_kind || 'file'})`, [
                 viewerLink(inlineUrl, '↗ Open in Tab'),
                 viewerLink(downloadUrl, '⬇️ Download', { download: f.filename || 'document' })
@@ -190,7 +208,7 @@
                     el('div', { style: { padding: '1rem', color: 'var(--text-secondary)' }, text: 'Loading BOQ CSV preview...' })
                 ]);
                 viewerArea.appendChild(wrap);
-                this.renderCsvInto(wrap, f.id);
+                this.renderCsvInto(wrap, f.pack_file_id || f.id, Boolean(f.pack_file_id));
                 return;
             }
             if (fname.endsWith('.pdf')) {
@@ -200,13 +218,16 @@
             viewerArea.appendChild(el('div', { className: 'crm-inspector-empty' }, [
                 el('div', { style: { fontSize: '2rem' }, text: '📦' }),
                 el('p', { text: `${f.filename} is ready for download.` }),
+                f.ai_description ? el('p', { className: 'crm-tp-muted', style: { maxWidth: '460px' }, text: f.ai_description }) : null,
                 el('a', { href: downloadUrl, download: f.filename || 'file', className: 'btn btn-primary', style: { textDecoration: 'none' }, text: '⬇️ Download File' })
             ]));
         },
 
-        async renderCsvInto(wrap, fileId) {
+        async renderCsvInto(wrap, fileId, isPackFile) {
             try {
-                const csvData = await window.CRMApi.getCsvPreview(fileId);
+                const csvData = isPackFile
+                    ? await window.CRMApi.getPackCsvPreview(fileId)
+                    : await window.CRMApi.getCsvPreview(fileId);
                 clear(wrap);
                 const headers = csvData.headers || [];
                 const rows = csvData.rows || [];
@@ -256,12 +277,12 @@
             viewerArea.appendChild(el('div', { className: 'crm-inspector-empty' }, [
                 el('div', { style: { fontSize: '2.2rem' }, text: '📡' }),
                 el('h4', { style: { fontSize: '0.96rem', fontWeight: '700' }, text: 'No RFP PDF downloaded for this tender' }),
-                el('p', { style: { fontSize: '0.82rem', maxWidth: '380px' }, text: 'Auto-dropped tenders and BHEL / ISRO listings link to the portal page instead of a PDF. Fetch it from GeM or open the portal listing.' }),
+                el('p', { style: { fontSize: '0.82rem', maxWidth: '380px' }, text: 'Auto-dropped tenders and BHEL / ISRO listings link to the portal page instead of a PDF. For a GeM bid, download the PDF from GeM in your browser and import it; otherwise open the portal listing.' }),
                 el('div', { style: { display: 'flex', gap: '0.6rem', marginTop: '0.5rem' } }, [
                     ctx.bidNo && window.CRMState.isAdmin() ? el('button', {
                         type: 'button',
                         className: 'btn btn-primary',
-                        text: '🔄 Fetch PDF & Re-analyze',
+                        text: '📥 Import PDF to Re-analyze',
                         onClick: () => {
                             if (typeof window.reanalyzeBid === 'function') window.reanalyzeBid(encodeURIComponent(ctx.bidNo));
                         }

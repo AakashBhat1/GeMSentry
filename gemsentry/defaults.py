@@ -23,7 +23,7 @@ DEFAULT_SCORING_CONFIG = {
     },
     "dates": {"stale_start_penalty": False, "stale_start_days": 30},
     "analysis": {"max_pdf_pages": 40},
-    "search": {"max_workers": 5},
+    "search": {"max_workers": 3},
     "epbg": {
         "free_threshold_pct": 3.0,
         "max_penalty_pct": 10.0
@@ -59,7 +59,11 @@ DEFAULT_SCORING_CONFIG = {
         "omnibus_min_match_ratio": 0.34,
         # A single matched keyword this short, when it is not a declared
         # strong_keyword, is treated as coincidence rather than relevance.
-        "lone_acronym_max_len": 3
+        "lone_acronym_max_len": 3,
+        # Non-GeM portal tables rarely publish bid value or turnover bars;
+        # scoring missing fields at 0.7 keeps 1-keyword Defence/PSU tenders in
+        # Review instead of auto-dropping them at fit=50.
+        "external_card_unknown_subscore": 0.7
     },
     "priority": {
         "fit_weight": 0.6,
@@ -77,7 +81,12 @@ DEFAULT_SCORING_CONFIG = {
         "download_timeout": 15,
         # The Playwright fallback is sequential and costs ~15s per failure;
         # cap it so a degraded portal cannot stall a run for half an hour.
-        "max_browser_fallbacks": 25
+        "max_browser_fallbacks": 25,
+        # Auto-fetch embedded buyerAtc / specificationDocument PDFs on Custom,
+        # BOQ, and high-fit GeM bids so hidden turnover/MAF/relaxation clauses
+        # are parsed during analysis.
+        "fetch_custom_bid_annexures": True,
+        "max_annexures_per_bid": 4
     }
 }
 
@@ -149,7 +158,7 @@ DEFAULT_COMPANY_PROFILE = {
                 "cctv", "ip camera", "nvr", "video analytics", "anpr",
                 "number plate recognition", "artificial intelligence",
                 "machine learning", "computer vision", "surveillance system",
-                "command and control"
+                "command and control", "firewall", "cybersecurity", "cyber security"
             ],
             "keywords": [
                 "artificial intelligence", "ai based", "ai-based", "software",
@@ -294,7 +303,7 @@ DEFAULT_COMPANY_PROFILE = {
                 "rtk survey", "gnss survey"
             ],
             "keywords": [
-                "dgps survey", "gis survey", "dgps", "gis mapping", "gis",
+                "dgps survey", "dgps", "gis survey", "gis mapping", "gis",
                 "differential gps", "geospatial", "geospatial survey",
                 "geospatial mapping", "topographic survey", "topographical survey",
                 "cadastral survey", "drone survey", "uav survey", "aerial survey",
@@ -360,5 +369,3 @@ DEFAULT_COMPANY_PROFILE = {
         "prefer_custom_bids": True
     }
 }
-
-# Indian states for consignee matching (lowercase keys)

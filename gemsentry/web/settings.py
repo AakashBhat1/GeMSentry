@@ -247,11 +247,13 @@ def serve_pdf(filename):
     if not user:
         return jsonify({"error": "Forbidden"}), 403
     if user.get("role") != "admin":
+        import re as _re
+        from gemsentry.web import crm as crm_web
+        svc = crm_web._crm()
+        company = svc.repo.get_company(user["company_id"]) if user.get("company_id") else None
         disk_folder = (user.get("disk_folder") or "").strip()
-        if not disk_folder and user.get("company_id"):
-            from gemsentry.crm import crm_service
-            company = crm_service.repo.get_company(user["company_id"])
-            disk_folder = (company.get("disk_folder") or "").strip() if company else ""
+        if not disk_folder and company:
+            disk_folder = (company.get("disk_folder") or "").strip()
         if not disk_folder:
             return jsonify({"error": "Forbidden"}), 403
 
@@ -264,5 +266,13 @@ def serve_pdf(filename):
             scope_dir = os.path.realpath(os.path.join(company_dir, subfolder_scope))
             if not _is_within_dir(scope_dir, candidate):
                 return jsonify({"error": "Forbidden"}), 403
+
+        # Confidential vendors cannot fetch primary GeM Bid PDFs directly even inside their own folder.
+        if (
+            user.get("role") == "vendor"
+            and (company is None or company.get("confidential_mode", 1))
+            and _re.match(r"^GEM[_-]\d{4}[_-][A-Za-z]+[_-]\d+\.pdf$", os.path.basename(candidate), _re.IGNORECASE)
+        ):
+            return jsonify({"error": "Forbidden"}), 403
 
     return send_from_directory(paths.TENDERS_DIR, safe_path)

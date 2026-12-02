@@ -180,7 +180,11 @@
                             btn.disabled = true;
                             btn.textContent = '⏳ Exporting...';
                             try {
-                                await window.CRMApi.downloadCompanyExcel(selectedCompany.id, state.folders.selectedSubfolderId);
+                                await window.CRMApi.downloadCompanyExcel(
+                                    selectedCompany.id,
+                                    state.folders.selectedSubfolderId,
+                                    state.folders.deadlineFilter || 'realistic'
+                                );
                                 window.crmToast(`Downloaded ${selectedCompany.name} Excel workbook.`, 'success');
                             } catch (err) {
                                 window.crmToast(err.message || 'Excel export failed', 'error');
@@ -259,7 +263,9 @@
             const searchInput = el('input', {
                 type: 'search',
                 value: state.folders.searchQuery || '',
-                placeholder: 'Search dossiers by title, bid no, SL #, buyer...',
+                placeholder: state.isVendor()
+                    ? 'Search dossiers by title, Ref Code (VP-...), SL #, ministry/buyer...'
+                    : 'Search dossiers by title, bid no, SL #, buyer...',
                 style: {
                     width: '100%',
                     padding: '0.45rem 0.7rem',
@@ -309,9 +315,24 @@
                 el('option', { value: 'PENDING', selected: state.folders.decisionFilter === 'PENDING', text: '⏳ Pending Decision' })
             ]);
 
+            const activeDl = state.folders.deadlineFilter || 'realistic';
+            const deadlineSelect = el('select', {
+                className: 'crm-select-sm',
+                style: { flex: '1' },
+                title: 'Filter folder dossiers by remaining deadline',
+                onChange: (e) => {
+                    state.folders.deadlineFilter = e.target.value;
+                    this.loadDossiers();
+                }
+            }, [
+                el('option', { value: 'realistic', selected: activeDl === 'realistic', text: '🎯 Realistic Deadlines (5+ Days)' }),
+                el('option', { value: 'open', selected: activeDl === 'open', text: '🟢 All Open (Not Expired)' }),
+                el('option', { value: 'all', selected: activeDl === 'all', text: '🗂️ Include Past / Archive' })
+            ]);
+
             const filtersBox = el('div', { className: 'crm-dossier-filters' }, [
                 searchInput,
-                el('div', { style: { display: 'flex', gap: '0.45rem' } }, [stageSelect, decisionSelect])
+                el('div', { style: { display: 'flex', gap: '0.45rem', flexWrap: 'wrap' } }, [deadlineSelect, stageSelect, decisionSelect])
             ]);
 
             const listBody = el('div', { id: 'crmDossierListBody', className: 'crm-dossier-list' });
@@ -335,7 +356,8 @@
                     subfolder_id: state.folders.selectedSubfolderId || '',
                     q: state.folders.searchQuery || '',
                     stage: state.folders.stageFilter || '',
-                    vendor_decision: state.folders.decisionFilter || ''
+                    vendor_decision: state.folders.decisionFilter || '',
+                    deadline_scope: state.folders.deadlineFilter || 'realistic'
                 });
                 const list = data.tenders || data.items || (Array.isArray(data) ? data : []);
                 state.folders.tenders = list;
@@ -361,11 +383,28 @@
             const list = state.folders.tenders || [];
 
             if (list.length === 0) {
+                const dlScope = state.folders.deadlineFilter || 'realistic';
                 listBody.appendChild(
                     el('div', { className: 'crm-inspector-empty' }, [
                         el('div', { style: { fontSize: '2rem' }, text: '📂' }),
-                        el('h4', { text: 'No dossiers in this folder' }),
-                        el('p', { style: { fontSize: '0.78rem' }, text: state.isAdmin() ? 'Move tenders here from the Discovery Inbox or click "Scan & Clean Legacy Disk Folders" in the Admin tab.' : 'No tenders have been assigned to this folder yet.' })
+                        el('h4', { text: dlScope === 'all' ? 'No dossiers in this folder' : 'No dossiers with realistic upcoming deadlines' }),
+                        el('p', {
+                            style: { fontSize: '0.78rem' },
+                            text: dlScope === 'all'
+                                ? (state.isAdmin() ? 'Move tenders here from the Discovery Inbox or click "Scan & Clean Legacy Disk Folders" in the Admin tab.' : 'No tenders have been assigned to this folder yet.')
+                                : 'Expired and closing-soon tenders are hidden by default so you only see actionable bids.'
+                        }),
+                        dlScope !== 'all' ? el('button', {
+                            type: 'button',
+                            className: 'btn-crm-toolbar',
+                            style: { marginTop: '0.5rem' },
+                            text: '🗂️ Show Past / Archived Dossiers',
+                            onClick: () => {
+                                state.folders.deadlineFilter = 'all';
+                                this.renderListPaneHeader();
+                                this.loadDossiers();
+                            }
+                        }) : null
                     ])
                 );
                 return;
@@ -395,11 +434,19 @@
                 if (dossier.sl_no) {
                     topPills.push(el('span', { className: 'crm-pill crm-pill-synced', text: `SL #${dossier.sl_no}` }));
                 }
-                if (dossier.bid_no) {
-                    topPills.push(el('span', { className: 'crm-row-bid', text: dossier.bid_no }));
+                const displayIdent = state.isVendor() ? (dossier.ref_code || '') : (dossier.bid_no || dossier.ref_code || '');
+                if (displayIdent) {
+                    topPills.push(el('span', { className: 'crm-row-bid', text: displayIdent }));
                 }
                 if (dossier.subfolder_name || dossier.subfolder_slug) {
                     topPills.push(el('span', { className: 'crm-pill crm-pill-neutral', text: `📂 ${dossier.subfolder_name || dossier.subfolder_slug}` }));
+                }
+                const dLeft = (dossier.days_left !== undefined && dossier.days_left !== null)
+                    ? Number(dossier.days_left)
+                    : (typeof window.gemDaysToDeadline === 'function' ? window.gemDaysToDeadline(dossier.end_date) : null);
+                if (dLeft !== null && !Number.isNaN(dLeft)) {
+                    const dlCls = dLeft <= 0 ? 'crm-pill-drop' : (dLeft < 5 ? 'crm-pill-review' : 'crm-pill-pursue');
+                    topPills.push(el('span', { className: `crm-pill ${dlCls}`, text: dLeft <= 0 ? '⌛ Closed' : `⏳ ${dLeft}d left` }));
                 }
                 topPills.push(el('span', { className: `crm-pill ${decisionBadgeClass}`, text: decisionLabel }));
 

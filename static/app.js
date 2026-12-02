@@ -607,25 +607,14 @@
             }
         }
 
-        async function reanalyzeBid(encodedBidId) {
+        function reanalyzeBid(encodedBidId) {
             const bidId = decodeURIComponent(encodedBidId);
-            try {
-                const response = await fetch('/api/scrape/id', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ bid_id: bidId })
-                });
-                const resData = await response.json();
-                if (resData.error) {
-                    alert(resData.error);
-                } else {
-                    openScraperModal();
-                    document.getElementById('consoleLogs').innerText = `Re-analyzing Bid: ${bidId}...`;
-                }
-            } catch (err) {
-                console.error("Failed to re-analyze bid:", err);
-                alert("Failed to trigger re-analysis.");
-            }
+            openScraperModal();
+            document.getElementById('consoleLogs').innerText =
+                `To analyse ${bidId} in full: open it on GeM in your browser, download the bid PDF ` +
+                '(and any annexures), then choose the file under "Import GeM PDFs" and press Import.';
+            const input = document.getElementById('gemImportFile');
+            if (input) input.focus();
         }
 
         // Light is the working surface; dark is opt-in and remembered.
@@ -665,7 +654,10 @@
             const isAdmin = !window.CRMState || window.CRMState.isAdmin();
             if (!isAdmin) {
                 if (window.CRMState && typeof window.CRMState.switchMode === 'function') {
-                    window.CRMState.switchMode('folders');
+                    const startMode = window.CRMState.isVendor && window.CRMState.isVendor()
+                        ? 'vendor_selected'
+                        : 'folders';
+                    window.CRMState.switchMode(startMode);
                 }
                 return;
             }
@@ -928,7 +920,10 @@
                 "relay", "connectors", "repairing (electronics)", "supply",
                 "ht equipment", "lt equipment", "ht/lt equipment",
                 // Bare "inverter" sits outside the solar-prefixed variants above.
-                "inverter", "current transformer"
+                "inverter", "current transformer", "control panel",
+                "power supply repair", "pcb repair", "dc-dc converter",
+                "ac-dc converter", "sspa", "printed circuit board",
+                "pcb design", "fpga", "semiconductor"
             ],
             smart_metering: [
                 "meter", "metering", "smart meter", "smart metering", "smart energy meter",
@@ -965,27 +960,36 @@
                 "virtual reality", "it infrastructure", "system integration",
                 "data center", "server", "digital transformation", "e-governance",
                 "website development", "web portal", "custom software",
-                "application development", "api integration", "mobile application"
+                "application development", "api integration", "mobile application",
+                "ai based", "ai enabled", "thermal imaging", "image processing",
+                "embedded design", "software development"
             ],
             security_surveillance: [
                 "security", "cybersecurity", "firewall", "endpoint security",
                 "penetration testing", "vulnerability assessment", "surveillance",
                 "cctv", "video analytics", "facial recognition", "face recognition",
-                "biometric", "biometrics", "fingerprint", "access control"
+                "biometric", "biometrics", "fingerprint", "access control",
+                "perimeter security", "thermal imaging"
             ],
             defence_avionics: [
                 "defence", "military", "military grade", "radar", "gis",
                 "mapping", "cctv", "data aquisition", "indigenous",
-                "indigenous & development", "design",
-                "mechanical", "repair", "repairing", "avionics",
+                "indigenous & development", "indigenisation", "indigenization",
+                "indigenous development", "make in india", "import substitution",
+                "design", "embedded design", "mechanical", "repair", "repairing",
+                "pcb repair", "pcb design", "printed circuit board", "avionics",
+                "avionics repair", "thermal imaging", "reverse engineering",
+                "prototype development", "lru", "sspa", "fpga", "semiconductor",
                 "military engineering services"
             ],
             drones_uav: [
                 "drone", "drones", "uav", "uavs", "unmanned aerial vehicle",
                 "unmanned aerial vehicles (uavs)", "unmanned aircraft",
-                "remotely piloted aircraft", "multirotor", "quadcopter",
-                "fixed wing drone", "drone survey", "uav survey", "aerial survey",
-                "airborne lidar", "lidar survey", "orthomosaic", "photogrammetry"
+                "remotely piloted aircraft", "rpas", "multirotor", "quadcopter",
+                "fixed wing drone", "anti drone", "counter drone", "drone detection",
+                "agricultural drone", "kisan drone", "drone survey", "uav survey",
+                "aerial survey", "airborne lidar", "lidar survey", "orthomosaic",
+                "photogrammetry"
             ],
             dgps_gis_survey: [
                 "dgps", "dgps survey", "differential gps", "gis", "gis survey", "gis mapping",
@@ -1250,6 +1254,10 @@
                 
                 const consoleLogs = document.getElementById('consoleLogs');
                 const startBtn = document.getElementById('startScrapeBtn');
+                const gemNotice = document.getElementById('gemImportNotice');
+                if (gemNotice && data && data.gem_notice) {
+                    gemNotice.textContent = data.gem_notice;
+                }
                 
                 // Update log session hint if present, else fallback
                 if (data && data.hasOwnProperty('log_session_path') && data.log_session_path) {
@@ -1276,11 +1284,14 @@
                     startBtn.innerText = 'Start Scraper';
                     startBtn.style.opacity = '1';
                     
-                    if (data.logs && data.logs.length > 0) {
+                    if ((data.logs && data.logs.length > 0) || data.outcome) {
                         // The mere presence of log lines used to be read as
                         // success, so a crashed scrape still reported
                         // [SUCCESS]. Trust the backend's outcome instead.
-                        consoleLogs.innerText = data.logs.join('\n') + '\n\n' + jobOutcomeMessage(data);
+                        const logPrefix = (data.logs && data.logs.length > 0)
+                            ? data.logs.join('\n') + '\n\n'
+                            : '';
+                        consoleLogs.textContent = logPrefix + jobOutcomeMessage(data);
                         consoleLogs.scrollTop = consoleLogs.scrollHeight;
                         
                         // Stop polling and update main dashboard
@@ -1350,7 +1361,6 @@
             
             const pageLimit = document.getElementById('modalPageLimit').value;
             const maxPages = pageLimit === 'auto' ? null : parseInt(pageLimit);
-            const sortOrder = document.getElementById('modalSortOrder').value;
             const minDaysLeftInput = document.getElementById('modalMinDaysLeft');
             const minDaysLeftVal = minDaysLeftInput ? parseInt(minDaysLeftInput.value) : 5;
             const enableTarget = document.getElementById('enableTargetGoal') ? document.getElementById('enableTargetGoal').checked : false;
@@ -1359,7 +1369,6 @@
             const payload = {
                 keywords: selected,
                 max_pages: maxPages,
-                sort_order: sortOrder,
                 min_days_left: isNaN(minDaysLeftVal) ? 5 : minDaysLeftVal
             };
             if (enableTarget && targetCount) {
@@ -1440,33 +1449,36 @@
             }
         }
 
-        async function triggerManualAcquisition() {
-            const bidId = document.getElementById('manualBidId').value.trim();
-            if (!bidId) {
-                alert("Please enter a Bid ID or Bid Number.");
+        // GeM blocks automated access, so GeM bids come in as PDFs the user
+        // downloaded in their own browser: a .zip of bid PDFs (annexures in the
+        // same folder as their bid) or a single bid PDF.
+        async function triggerGemImport() {
+            const input = document.getElementById('gemImportFile');
+            const file = input && input.files && input.files[0];
+            if (!file) {
+                alert('Choose a .zip of GeM bid PDFs or a single .pdf first.');
                 return;
             }
-            
+            const body = new FormData();
+            body.append('file', file);
             try {
-                const response = await fetch('/api/scrape/id', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ bid_id: bidId })
-                });
+                const response = await fetch('/api/gem/import', { method: 'POST', body });
                 const resData = await response.json();
-                if (resData.error) {
-                    alert(resData.error);
-                } else {
-                    document.getElementById('consoleLogs').innerText = `Triggering manual acquisition for Bid: ${bidId}...`;
-                    
-                    // Restart polling if stopped
-                    if (!pollingInterval) {
-                        pollingInterval = setInterval(checkScraperStatus, 1000);
-                    }
+                if (!response.ok || resData.error) {
+                    const skipped = (resData.skipped || [])
+                        .map(item => `${item.file}: ${item.reason}`)
+                        .join('\n');
+                    alert((resData.error || 'Import failed.') + (skipped ? '\n\n' + skipped : ''));
+                    return;
+                }
+                input.value = '';
+                document.getElementById('consoleLogs').innerText = resData.message;
+                if (!pollingInterval) {
+                    pollingInterval = setInterval(checkScraperStatus, 1000);
                 }
             } catch (err) {
-                console.error("Failed to start manual acquisition:", err);
-                alert("Failed to start manual acquisition. Please try again.");
+                console.error('Failed to start GeM import:', err);
+                alert('Failed to upload the file. Please try again.');
             }
         }
 
@@ -1604,6 +1616,9 @@
 
             updateLiveExcelHUD();
             updateCardLiveExcelButtons();
+            if (window.CRMPortalShortlistView && typeof window.CRMPortalShortlistView.refreshIfActive === 'function') {
+                window.CRMPortalShortlistView.refreshIfActive();
+            }
         }
 
         async function fetchLiveExcelStatus() {
@@ -1876,6 +1891,15 @@
             updateTodayTriageCounts();
             updateLiveExcelHUD();
             filterData();
+            window.GeMSentryBridge = {
+                getTenders: () => tenders,
+                overrideStatus: (bidNo, status) => overrideStatus(encodeURIComponent(bidNo), status),
+                toggleLiveExcel: (bidNo) => toggleLiveExcel(encodeURIComponent(bidNo)),
+                isInLiveExcel: (bidNo) => Boolean(liveExcelState && liveExcelState.tenderBids && liveExcelState.tenderBids.has(bidNo)),
+            };
+            if (window.CRMPortalShortlistView && typeof window.CRMPortalShortlistView.syncFromTenders === 'function') {
+                window.CRMPortalShortlistView.syncFromTenders(tenders);
+            }
         }
 
         function renderKeywordFilters() {
@@ -2344,27 +2368,45 @@
             return Number.isFinite(configured) && configured >= 0 ? configured : 5;
         }
 
-        function gemDateTimestamp(dateStr) {
-            if (!dateStr) return Number.NEGATIVE_INFINITY;
-            const match = String(dateStr).trim().match(
-                /^(\d{1,2})-(\d{1,2})-(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)?)?$/i
+        const _MONTH_LOOKUP = {
+            jan: 0, january: 0, feb: 1, february: 1, mar: 2, march: 2,
+            apr: 3, april: 3, may: 4, jun: 5, june: 5,
+            jul: 6, july: 6, aug: 7, august: 7, sep: 8, sept: 8, september: 8,
+            oct: 9, october: 9, nov: 10, november: 10, dec: 11, december: 11
+        };
+
+        function parsePortalDateMs(dateStr, endOfDayWhenTimeless = false) {
+            if (!dateStr) return null;
+            const s = String(dateStr).trim().replace(/\s+/g, ' ');
+            const m = s.match(
+                /^(\d{1,2})-(\d{1,2}|[A-Za-z]{3,9})-(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?)?/i
             );
-            if (match) {
-                let hours = Number(match[4] || 0);
-                const meridiem = (match[6] || '').toUpperCase();
+            if (m) {
+                const day = Number(m[1]);
+                const rawMonth = m[2].toLowerCase();
+                const month = /^\d+$/.test(rawMonth) ? Number(rawMonth) - 1 : _MONTH_LOOKUP[rawMonth];
+                const year = Number(m[3]);
+                if (month === undefined || month < 0 || month > 11) return null;
+                let hours = m[4] !== undefined ? Number(m[4]) : (endOfDayWhenTimeless ? 23 : 0);
+                const minutes = m[5] !== undefined ? Number(m[5]) : (endOfDayWhenTimeless ? 59 : 0);
+                const seconds = m[6] !== undefined ? Number(m[6]) : (endOfDayWhenTimeless ? 59 : 0);
+                const meridiem = (m[7] || '').toUpperCase();
                 if (meridiem === 'PM' && hours < 12) hours += 12;
                 if (meridiem === 'AM' && hours === 12) hours = 0;
-                return new Date(
-                    Number(match[3]), Number(match[2]) - 1, Number(match[1]),
-                    hours, Number(match[5] || 0)
-                ).getTime();
+                const dt = new Date(year, month, day, hours, minutes, seconds);
+                return Number.isNaN(dt.getTime()) ? null : dt.getTime();
             }
-            const fallback = Date.parse(dateStr);
-            return Number.isNaN(fallback) ? Number.NEGATIVE_INFINITY : fallback;
+            const fallback = Date.parse(s);
+            return Number.isNaN(fallback) ? null : fallback;
         }
 
-        // Feature C: parse GeM "DD-MM-YYYY HH:MM AM/PM" end date → whole days from now
-        // (negative = already closed). Returns null when the date is unparseable.
+        function gemDateTimestamp(dateStr) {
+            const ms = parsePortalDateMs(dateStr, false);
+            return ms === null ? Number.NEGATIVE_INFINITY : ms;
+        }
+
+        // Feature C: parse GeM/portal end date → whole days from now
+        // (strictly negative when already closed). Returns null when unparseable.
         function gemDaysToDeadline(dateStr) {
             if (!dateStr) return null;
             if (deadlineDaysCache.has(dateStr)) return deadlineDaysCache.get(dateStr);
@@ -2374,26 +2416,13 @@
         }
 
         function computeDaysToDeadline(dateStr) {
-            try {
-                const parts = dateStr.trim().split(' ');
-                if (parts.length < 2) return null;
-                const dateParts = parts[0].split('-');
-                const timeParts = parts[1].split(':');
-                if (dateParts.length < 3 || timeParts.length < 2) return null;
-                const day = parseInt(dateParts[0]);
-                const month = parseInt(dateParts[1]) - 1;
-                const year = parseInt(dateParts[2]);
-                let hours = parseInt(timeParts[0]);
-                const minutes = parseInt(timeParts[1]);
-                if (parts[2] && parts[2].toUpperCase() === 'PM' && hours < 12) hours += 12;
-                if (parts[2] && parts[2].toUpperCase() === 'AM' && hours === 12) hours = 0;
-                if ([day, month, year, hours, minutes].some(isNaN)) return null;
-                const deadline = new Date(year, month, day, hours, minutes);
-                if (isNaN(deadline.getTime())) return null;
-                return Math.ceil((deadline - new Date()) / (1000 * 60 * 60 * 24));
-            } catch (e) {
-                return null;
+            const ms = parsePortalDateMs(dateStr, true);
+            if (ms === null) return null;
+            const diffMs = ms - Date.now();
+            if (diffMs <= 0) {
+                return Math.min(-1, Math.floor(diffMs / 86400000));
             }
+            return Math.ceil(diffMs / 86400000);
         }
 
         function filterData() {
@@ -2900,7 +2929,7 @@
                                 <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                                     <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 1121.21 8H17" />
                                 </svg>
-                                Re-analyze
+                                Import PDF to re-analyze
                             </button>
                         `;
                     } else {
@@ -2962,7 +2991,7 @@
                                     <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
                                         <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 1121.21 8H17" />
                                     </svg>
-                                    Fetch PDF & Re-analyze
+                                    Import PDF to re-analyze
                                 </button>
                             `;
                         }

@@ -252,7 +252,7 @@ class _FakeCRMService:
             return None, "Invalid: not a CSV file."
         return {"headers": ["Item", "Qty"], "rows": [["Scanner", "2"]], "truncated": False}, None
 
-    def export_company_excel(self, company_id, caller_user, subfolder_id=None):
+    def export_company_excel(self, company_id, caller_user, subfolder_id=None, deadline_scope=None):
         if caller_user.get("role") != "admin" and company_id != caller_user.get("company_id"):
             raise PermissionError("Forbidden")
         out_path = os.path.join(self.tenders_dir, "reports", f"{company_id}.xlsx")

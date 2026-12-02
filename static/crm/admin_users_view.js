@@ -109,15 +109,21 @@
                 auto_sync_master: 1
             };
 
-            const idInput = el('input', { type: 'text', value: editing.id || '', placeholder: 'e.g. hanmars, rajiv_mital (auto if blank)' });
-            const nameInput = el('input', { type: 'text', value: editing.name || '', required: true, placeholder: 'e.g. Hanmars Systems' });
-            const folderInput = el('input', { type: 'text', value: editing.disk_folder || '', placeholder: 'e.g. hanmars' });
+            const idInput = el('input', { type: 'text', value: editing.id || '', placeholder: 'Optional custom slug (auto if blank)' });
+            const nameInput = el('input', { type: 'text', value: editing.name || '', required: true, placeholder: 'Company or OEM Partner Name' });
+            const folderInput = el('input', { type: 'text', value: editing.disk_folder || '', placeholder: 'Folder name under tenders/' });
             const typeSelect = el('select', {}, [
                 el('option', { value: 'vendor', selected: editing.type === 'vendor', text: 'Vendor (Confidential Scope)' }),
                 el('option', { value: 'admin', selected: editing.type === 'admin', text: 'Admin / Core Team (ETSPL)' }),
                 el('option', { value: 'internal', selected: editing.type === 'internal', text: 'Internal Division (Small / Misc)' })
             ]);
             const categoryInput = el('input', { type: 'text', value: editing.category || '', placeholder: 'e.g. Drone / UAV, Biometrics, Power Supply' });
+            const autoLineSelect = el('select', {}, [
+                el('option', { value: '', selected: !editing.auto_business_line, text: 'Manual Folder Assignment Only' }),
+                el('option', { value: 'drone', selected: editing.auto_business_line === 'drone', text: '🚁 Auto-Feed All Scraped & Selected Drone Tenders' }),
+                el('option', { value: 'power_supply', selected: editing.auto_business_line === 'power_supply', text: '⚡ Auto-Feed Power Supply Tenders' }),
+                el('option', { value: 'ai_it', selected: editing.auto_business_line === 'ai_it', text: '🤖 Auto-Feed AI / IT / Biometrics Tenders' })
+            ]);
             const colorInput = el('input', { type: 'text', value: editing.color || '#3B82F6', placeholder: '#10B981' });
             const sheetInput = el('input', { type: 'text', value: editing.google_sheet_url || editing.google_sheet_id || '', placeholder: 'https://docs.google.com/spreadsheets/d/...' });
             const confCheck = el('input', { type: 'checkbox', checked: Boolean(editing.confidential_mode) });
@@ -132,6 +138,7 @@
                         disk_folder: folderInput.value.trim() || nameInput.value.trim().toLowerCase(),
                         type: typeSelect.value,
                         category: categoryInput.value.trim(),
+                        auto_business_line: autoLineSelect.value,
                         color: colorInput.value.trim() || '#3B82F6',
                         google_sheet_url: sheetInput.value.trim(),
                         google_sheet_id: sheetInput.value.trim(),
@@ -156,12 +163,13 @@
                     el('div', { className: 'crm-form-field' }, [el('label', { text: 'Disk Folder (under tenders/)' }), folderInput]),
                     el('div', { className: 'crm-form-field' }, [el('label', { text: 'Company Type' }), typeSelect]),
                     el('div', { className: 'crm-form-field' }, [el('label', { text: 'Category / Domain' }), categoryInput]),
+                    el('div', { className: 'crm-form-field' }, [el('label', { text: 'Two-Window Auto-Feed' }), autoLineSelect]),
                     el('div', { className: 'crm-form-field' }, [el('label', { text: 'Badge Color (Hex)' }), colorInput]),
-                    el('div', { className: 'crm-form-field span-2' }, [el('label', { text: 'Dedicated Vendor Google Sheet URL or ID' }), sheetInput]),
-                    el('div', { className: 'crm-form-field span-2', style: { flexDirection: 'row', gap: '1.25rem', alignItems: 'center', marginTop: '0.2rem' } }, [
+                    el('div', { className: 'crm-form-field' }, [el('label', { text: 'Dedicated Vendor Google Sheet URL or ID' }), sheetInput]),
+                    el('div', { className: 'crm-form-field span-2', style: { flexDirection: 'row', gap: '1.25rem', alignItems: 'center', marginTop: '0.2rem', flexWrap: 'wrap' } }, [
                         el('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '0.4rem', cursor: 'pointer', textTransform: 'none', fontSize: '0.8rem' } }, [
                             confCheck,
-                            el('span', { text: 'Confidential Mode (Hide EMD & Est. Value from Vendor)' })
+                            el('span', { text: 'Confidential Mode (Hide GeM Bid No, Main RFP, EMD & Turnover; show Brief, Specs & Est. Value)' })
                         ]),
                         el('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '0.4rem', cursor: 'pointer', textTransform: 'none', fontSize: '0.8rem' } }, [
                             syncCheck,
@@ -258,12 +266,12 @@
                 type: 'text',
                 value: editing.username || '',
                 required: true,
-                placeholder: 'e.g. hanmars, sandeep, rajiv_mital'
+                placeholder: 'Account username (e.g. dylog)'
             });
             const displayInput = el('input', {
                 type: 'text',
                 value: editing.display_name || '',
-                placeholder: 'e.g. Sandeep (Hanmars)'
+                placeholder: 'Organization or Contact Name'
             });
             const roleSelect = el('select', {}, [
                 el('option', { value: 'vendor', selected: editing.role === 'vendor', text: 'vendor (Scoped to Own Company)' }),
@@ -276,7 +284,7 @@
             const scopeInput = el('input', {
                 type: 'text',
                 value: editing.subfolder_scope || '',
-                placeholder: 'Optional subfolder slug (e.g. sandeep, mangesh)'
+                placeholder: 'Optional subfolder slug (leave blank for full company access)'
             });
 
             const passInput = el('input', {
@@ -387,16 +395,45 @@
                         })
                     ]),
                     el('td', {}, [
-                        el('button', {
-                            type: 'button',
-                            className: 'btn-crm-toolbar',
-                            style: { padding: '0.22rem 0.5rem', fontSize: '0.73rem' },
-                            text: '🔑 Edit / Password',
-                            onClick: () => {
-                                state.admin.editingUser = Object.assign({}, u);
-                                this.render();
-                            }
-                        })
+                        el('div', { style: { display: 'inline-flex', gap: '0.35rem', alignItems: 'center' } }, [
+                            el('button', {
+                                type: 'button',
+                                className: 'btn-crm-toolbar',
+                                style: { padding: '0.22rem 0.5rem', fontSize: '0.73rem' },
+                                text: '🔑 Edit / Password',
+                                onClick: () => {
+                                    state.admin.editingUser = Object.assign({}, u);
+                                    this.render();
+                                }
+                            }),
+                            String(u.username || '').toLowerCase() !== 'etspl' ? el('button', {
+                                type: 'button',
+                                className: 'btn-crm-toolbar crm-tp-danger',
+                                style: { padding: '0.22rem 0.45rem', fontSize: '0.73rem' },
+                                title: 'Delete user account',
+                                text: '🗑️',
+                                onClick: async () => {
+                                    const ok = await window.crmConfirm({
+                                        title: 'Delete User Account',
+                                        message: `Delete user "${u.username}"? Active sessions for this account will be revoked immediately.`,
+                                        confirmText: 'Delete User',
+                                        danger: true
+                                    });
+                                    if (!ok) return;
+                                    try {
+                                        await window.CRMApi.deleteUser(u.id || u.username);
+                                        if (state.admin.editingUser && state.admin.editingUser.id === u.id) {
+                                            state.admin.editingUser = null;
+                                        }
+                                        await this.loadUsers();
+                                        window.crmToast(`Deleted user "${u.username}".`, 'info');
+                                        this.render();
+                                    } catch (err) {
+                                        window.crmToast(err.message || 'Could not delete user', 'error');
+                                    }
+                                }
+                            }) : null
+                        ])
                     ])
                 ])
             );

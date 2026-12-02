@@ -13,6 +13,14 @@ MIN_TURNOVER_LABELS = (
     r'Minimum\s+Average\s+Annual\s+Turnover(?:\s+of\s+the\s+bidder)?',
     r'Average\s+Annual\s+Turnover(?:\s+of\s+the\s+bidder)?',
     r'Minimum\s+Annual\s+Turnover',
+    r'Average\s+Annual\s+Financial\s+Turnover',
+    r'Minimum\s+Annual\s+Financial\s+Turnover',
+)
+
+NIT_EST_VALUE_LABELS = (
+    r'Estimated\s+(?:Tender\s+)?Cost(?:\s+of\s+(?:Work|Tender))?',
+    r'Tender\s+Estimated\s+(?:Value|Cost)',
+    r'Approximate\s+(?:Tender\s+)?(?:Cost|Value)',
 )
 
 
@@ -36,6 +44,10 @@ def parse_estimated_bid_value(text):
         amount = _parse_inr_amount(match.group(1))
         if amount is not None and amount >= 1000:
             return amount
+
+    nit_est = parse_labelled_amount(text, NIT_EST_VALUE_LABELS, window=90)
+    if nit_est["state"] == "parsed" and nit_est["value"] and nit_est["value"] >= 1000:
+        return nit_est["value"]
     return None
 
 
@@ -87,7 +99,7 @@ def extract_bid_signals(text_clean, card_meta=None):
     # Item category / primary item (BE-15). The current GeM listing JSON
     # exposes these fields directly, so preserve that structured evidence
     # before falling back to PDF label parsing.
-    card_category = str(card_meta.get("item_category") or "").strip()
+    card_category = str(card_meta.get("item_category") or card_meta.get("product_category") or "").strip()
     card_primary = str(card_meta.get("primary_item") or "").strip()
     if card_category and card_category.upper() not in {"N/A", "NA", "NIL"}:
         signals["item_category"] = card_category
@@ -168,6 +180,12 @@ def extract_bid_signals(text_clean, card_meta=None):
         state = _match_indian_state(ministry)
     if not state:
         state = _match_indian_state(text_clean[:3000])
+    if not state and card_meta.get("location"):
+        state = _match_indian_state(str(card_meta["location"]))
+    if not state and card_meta.get("department"):
+        state = _match_indian_state(str(card_meta["department"]))
+    if not state and card_meta.get("title"):
+        state = _match_indian_state(str(card_meta["title"]))
     if state:
         signals["consignee_state"] = state
         flags["consignee_state"] = True
