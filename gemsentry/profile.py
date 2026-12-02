@@ -67,7 +67,10 @@ def _apply_active_preset(profile):
 
 def workspace_label(tenders_dir):
     """Human label for a workspace dir: tenders/ → 'main', tenders/personel → 'personel'."""
-    rel = os.path.relpath(tenders_dir, TENDERS_DIR)
+    try:
+        rel = os.path.relpath(tenders_dir, TENDERS_DIR)
+    except ValueError:  # different drives on Windows: not under TENDERS_DIR
+        return os.path.basename(os.path.normpath(tenders_dir)) or "main"
     return "main" if rel in (".", "") else rel.replace(os.sep, "_")
 
 

@@ -511,3 +511,11 @@ def test_starting_a_job_clears_the_previous_outcome(web_context):
     assert ctx.scrape_status["outcome"] is None
     assert ctx.scrape_status["error"] is None
     assert ctx.scrape_status["status"] == ctx.JOB_RUNNING
+
+
+def test_workspace_label_survives_a_workspace_on_another_drive(monkeypatch):
+    from gemsentry import profile as profile_mod
+
+    monkeypatch.setattr(profile_mod, "TENDERS_DIR", "C:/repo/tenders")
+
+    assert profile_mod.workspace_label("D:/tmp/pytest/ws1") == "ws1"

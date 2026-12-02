@@ -453,6 +453,9 @@ def test_active_preset_main_and_buyer_affinity_boost_defence_and_dpsu_rfps():
     assert cfg["fit"]["weights"]["buyer_affinity"] >= 0.5
     line_ids = {b["id"] for b in prof["business_lines"]}
     assert "indigenisation" in line_ids
+    # Buyer affinities live in the gitignored company_profile.local.json, so
+    # set the ones this test needs instead of depending on that file.
+    prof = {**prof, "buyer_affinity": {**(prof.get("buyer_affinity") or {}), "ISRO": 0.9, "URSC": 0.9}}
 
     # A ₹45L Counter-Drone RFP from ISRO / MDL scores full value_fit=1.0 and
     # outranks an identical unmapped municipal tender on Fit!
